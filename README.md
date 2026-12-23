@@ -47,7 +47,8 @@ opened (hover shows why):
   windows at their saved positions; tiled mode keeps tiled windows tiled and
   only moves them to their workspaces. A layout workspace only admits as many
   windows as the layout saved there — extra windows are pushed to the next free
-  workspace. The tool is greyed out when Hyprland is not available.
+  workspace. If applying a layout takes quickshell down, QUANT relaunches it.
+  The tool is greyed out when Hyprland is not available.
 
 Other Linux limitations to know about:
 

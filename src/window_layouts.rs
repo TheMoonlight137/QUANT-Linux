@@ -168,7 +168,11 @@ fn live_windows() -> std::result::Result<Vec<LiveWindow>, String> {
     Ok(list
         .into_iter()
         .filter_map(|c| {
-            if c.pid == own_pid || c.mapped == Some(false) || c.hidden == Some(true) {
+            if c.pid == own_pid
+                || pid_is_shell(c.pid)
+                || c.mapped == Some(false)
+                || c.hidden == Some(true)
+            {
                 return None;
             }
             let ws = c.workspace?;
@@ -194,6 +198,106 @@ fn live_windows() -> std::result::Result<Vec<LiveWindow>, String> {
             })
         })
         .collect())
+}
+
+#[derive(Clone)]
+struct ShellProc {
+    exe: PathBuf,
+    args: Vec<String>,
+}
+
+#[cfg(not(windows))]
+fn pid_is_shell(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| matches!(s.trim(), "qs" | "quickshell"))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn pid_is_shell(_: i64) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn running_shells() -> Vec<ShellProc> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let Some(pid) = e
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else {
+            continue;
+        };
+        let comm = comm.trim();
+        let raw = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let first = args
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !matches!(comm, "qs" | "quickshell") && !matches!(first, "qs" | "quickshell") {
+            continue;
+        }
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap_or_else(|_| PathBuf::from(args.first().cloned().unwrap_or_default()));
+        out.push(ShellProc {
+            exe,
+            args: args.into_iter().skip(1).collect(),
+        });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn running_shells() -> Vec<ShellProc> {
+    Vec::new()
+}
+
+/// If applying a layout took the shell down, bring it back.
+fn revive_shells(before: &[ShellProc]) -> bool {
+    if before.is_empty() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    if !running_shells().is_empty() {
+        return false;
+    }
+    let mut revived = false;
+    for shell in before {
+        let mut cmd = if Path::new("/usr/bin/setsid").is_file() {
+            let mut c = Command::new("/usr/bin/setsid");
+            c.arg("-f").arg(&shell.exe);
+            c
+        } else {
+            Command::new(&shell.exe)
+        };
+        cmd.args(&shell.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if cmd.spawn().is_ok() {
+            revived = true;
+        }
+    }
+    if revived {
+        std::thread::sleep(Duration::from_millis(450));
+    }
+    revived
 }
 
 fn workspace_target(workspace: &str) -> String {
@@ -572,8 +676,10 @@ impl Panel {
             self.feedback.clear();
             return;
         }
+        let shells = running_shells();
         let (applied, missing, failed, overflowed) =
             apply_layout(&layout.windows, &live, self.exact);
+        let revived = revive_shells(&shells);
         if applied == 0 {
             self.error = tr(
                 en,
@@ -596,6 +702,9 @@ impl Panel {
         }
         if overflowed > 0 {
             parts.push(format!("{} {overflowed}", tr(en, "přesunuto", "moved")));
+        }
+        if revived {
+            parts.push(tr(en, "quickshell obnoven", "quickshell restarted").into());
         }
         let msg = format!(
             "{} {} · {}",
