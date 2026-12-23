@@ -134,28 +134,33 @@ pub fn explore(p: &Path, select: bool) -> Result<()> {
     if !select && !p.is_file() {
         std::fs::create_dir_all(p).map_err(err)?;
     }
+    let target = if select && p.is_file() { p } else { p };
+    // Ask the desktop file manager to reveal the file or open the folder.
+    let raw = target.to_string_lossy();
+    let mut uri = String::from("file://");
+    uri.push_str(&percent_encode_path(&raw));
+    if !select && !p.is_file() && !uri.ends_with('/') {
+        uri.push('/');
+    }
+    if let Ok(out) = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ])
+        .output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("method return")
+    {
+        return Ok(());
+    }
     let target = if select && p.is_file() {
-        // Reveal the file through the FreeDesktop file manager interface.
-        let uri = format!("file://{}", percent_encode_path(&p.to_string_lossy()));
-        let shown = Command::new("dbus-send")
-            .args([
-                "--session",
-                "--dest=org.freedesktop.FileManager1",
-                "--type=method_call",
-                "/org/freedesktop/FileManager1",
-                "org.freedesktop.FileManager1.ShowItems",
-                &format!("array:string:{uri}"),
-                "string:",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if shown {
-            return Ok(());
-        }
         p.parent().unwrap_or(Path::new("/"))
-    } else if p.is_file() {
-        p
     } else {
         p
     };

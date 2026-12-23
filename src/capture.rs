@@ -1133,16 +1133,13 @@ fn vk(name: &str) -> Result<u16> {
 #[cfg(not(windows))]
 pub fn migrate_linux_keys(keys: [String; KEYS]) -> [String; KEYS] {
     let mut keys = keys;
-    for (i, (old, new)) in [
-        ("Ctrl+Alt+F9", "Ctrl+Alt+Shift+F9"),
-        ("Ctrl+Alt+F8", "Ctrl+Alt+Shift+F8"),
-        ("Ctrl+Alt+F10", "Ctrl+Alt+Shift+F10"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if keys[i].eq_ignore_ascii_case(old) {
-            keys[i] = new.into();
+    for key in keys.iter_mut() {
+        if let Some(n) = key
+            .strip_prefix("Ctrl+Alt+F")
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| (1..=12).contains(n))
+        {
+            *key = format!("Ctrl+Alt+Shift+F{n}");
         }
     }
     keys

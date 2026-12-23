@@ -13,6 +13,7 @@ sudo pacman -S --needed base-devel rust ffmpeg nodejs yt-dlp \
   wf-recorder grim slurp hyprpicker wl-clipboard \
   tesseract tesseract-data-eng tesseract-data-ces \
   onnxruntime-cpu gtk3 libayatana-appindicator \
+  xdg-desktop-portal xdg-desktop-portal-hyprland \
   xorg-xrandr libx11 libxrandr
 ```
 
@@ -78,6 +79,8 @@ cargo run --release
 | App mixer | Per-application volumes from `pactl list sink-inputs`; microphone boost is applied in software to recordings/listening. |
 | OCR | Tesseract CLI (`--psm 6`); languages are mapped from the UI codes to Tesseract codes. |
 | Clipboard files | `wl-copy --type text/uri-list` on Wayland, `xclip` on X11. |
+| File and folder pickers | XDG Desktop Portal (`rfd` xdg-portal backend); the portal chooser opens through the session's desktop portal (Hyprland/KDE/GTK). |
+| Open folder / reveal file | `org.freedesktop.FileManager1.ShowItems` via the session file manager, falling back to `xdg-open`. |
 | Trash | Freedesktop trash in `~/.local/share/Trash`, including files on other mounts. |
 | Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via libayatana-appindicator. |
 | Updates | Version check works, but the published installers are Windows packages; installing an update on Linux fails gracefully. |

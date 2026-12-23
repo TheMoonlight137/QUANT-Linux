@@ -1377,7 +1377,12 @@ impl App {
                     true,
                 ) {
                     c.keys[3] = if menu {
-                        "Ctrl+Alt+F11".into()
+                        // Keep the default away from Ctrl+Alt+F1..F12 VT switches on Linux.
+                        if cfg!(windows) {
+                            "Ctrl+Alt+F11".into()
+                        } else {
+                            "Ctrl+Alt+Shift+F11".into()
+                        }
                     } else {
                         String::new()
                     };
