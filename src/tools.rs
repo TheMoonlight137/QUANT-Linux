@@ -1408,6 +1408,10 @@ impl App {
             self.streamdock.ui(ui, en);
             return;
         }
+        if ty == "wlayouts" {
+            self.window_layouts.ui(ui, en);
+            return;
+        }
         if ty == "phone" {
             self.phone_ui(ui);
             return;

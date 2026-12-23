@@ -100,6 +100,10 @@ pub fn linux_unavailable(id: &str) -> Option<&'static str> {
         "restore" => Some("restore"),
         // Wayland compositors do not expose monitor gamma ramps.
         "display" if std::env::var_os("WAYLAND_DISPLAY").is_some() => Some("display"),
+        // Window layouts drive Hyprland directly through hyprctl.
+        "wlayouts" if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() => {
+            Some("wlayouts")
+        }
         _ => None,
     }
 }

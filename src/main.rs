@@ -30,6 +30,7 @@ mod updates;
 mod vision;
 mod voice;
 mod welcome;
+mod window_layouts;
 use eframe::egui::*;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, hotkey::HotKey};
 use quant::{
@@ -585,6 +586,7 @@ struct App {
     share: share::Panel,
     shot: shot::Panel,
     streamdock: streamdock::Panel,
+    window_layouts: window_layouts::Panel,
     animate: Option<(Instant, Vec2, Vec2)>,
     win_synced: bool,
     win_sync_tries: u8,
@@ -692,6 +694,7 @@ impl App {
             share: Default::default(),
             shot: Default::default(),
             streamdock: Default::default(),
+            window_layouts: Default::default(),
             animate: None,
             win_synced: false,
             win_sync_tries: 0,

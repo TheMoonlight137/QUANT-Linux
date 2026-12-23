@@ -1436,5 +1436,14 @@
     "tags": "stream dock opendeck deck ajazz akp03 streamdeck buttons macros hotkeys",
     "group": "utils",
     "category": "other"
+  },
+  {
+    "id": "wlayouts",
+    "title": "Window Layouts",
+    "sub": "Save & restore Hyprland windows",
+    "type": "wlayouts",
+    "tags": "hyprland window layouts workspace arrange positions size save restore fancyzones zones tiling floating desktop",
+    "group": "utils",
+    "category": "other"
   }
 ]

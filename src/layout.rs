@@ -1660,12 +1660,14 @@ impl App {
                                 "limiter" => "Vyžaduje Windows WinDivert.",
                                 "uninstall" => "Používá registry Windows.",
                                 "restore" => "Vyžaduje Windows File Recovery.",
+                                "wlayouts" => "Vyžaduje Hyprland.",
                                 _ => "Wayland neumožňuje změnu barev monitoru.",
                             },
                             match key {
                                 "limiter" => "Requires Windows WinDivert.",
                                 "uninstall" => "Uses the Windows registry.",
                                 "restore" => "Requires Windows File Recovery.",
+                                "wlayouts" => "Requires Hyprland.",
                                 _ => "Wayland does not expose monitor colour controls.",
                             },
                         );

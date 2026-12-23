@@ -1436,5 +1436,14 @@
     "tags": "stream dock opendeck deck ajazz akp03 streamdeck buttons macros hotkeys tlačítka",
     "group": "utils",
     "category": "other"
+  },
+  {
+    "id": "wlayouts",
+    "title": "Rozložení oken",
+    "sub": "Uložit a obnovit okna Hyprlandu",
+    "type": "wlayouts",
+    "tags": "hyprland okna rozložení layout pracovní plochy uspořádání pozice velikost uložit obnovit zóny plovoucí dlaždice",
+    "group": "utils",
+    "category": "other"
   }
 ]

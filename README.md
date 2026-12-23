@@ -1,5 +1,5 @@
 <h1 align="center">QUANT</h1>
-<p align="center">Record game clips, translate chat and connect your phone.<br><b>100 tools in one app — original Windows app, ported to Linux.</b></p>
+<p align="center">Record game clips, translate chat and connect your phone.<br><b>106 tools in one app — original Windows app, ported to Linux.</b></p>
 
 > **Linux port:** builds and runs natively on Linux (developed on Arch/Hyprland).
 > See [docs/build-linux.md](docs/build-linux.md) for dependencies, limitations and
@@ -41,6 +41,14 @@ opened (hover shows why):
   background so the device picks up changes. It needs OpenDeck
   (`~/.config/opendeck/profiles`).
 
+- **Window Layouts** is a Hyprland extra: it saves every normal window with its
+  workspace, position and size, previews the arrangement, and restores it via
+  `hyprctl` (stored in `~/.config/quant/layouts.json`). Exact mode floats
+  windows at their saved positions; tiled mode keeps tiled windows tiled and
+  only moves them to their workspaces. A layout workspace only admits as many
+  windows as the layout saved there — extra windows are pushed to the next free
+  workspace. The tool is greyed out when Hyprland is not available.
+
 Other Linux limitations to know about:
 
 - **OS requirement:** recording and clipping use `wf-recorder` and work on
@@ -74,7 +82,7 @@ Other Linux limitations to know about:
 
 ## One app, two layouts
 
-Press <kbd>Ctrl</kbd> + <kbd>M</kbd> to switch at any time. Both layouts include all 100 tools.
+Press <kbd>Ctrl</kbd> + <kbd>M</kbd> to switch at any time. Both layouts include all 106 tools.
 
 <table>
   <tr>
@@ -111,7 +119,7 @@ Select a screenshot for a closer look. These previews use demo data.
 </table>
 
 <details>
-<summary><b>Explore all 100 tools & screenshots</b></summary>
+<summary><b>Explore all 106 tools & screenshots</b></summary>
 
 Select any tool name to see its window.
 
