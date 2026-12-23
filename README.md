@@ -21,6 +21,47 @@
   <a href="https://github.com/noqter/QUANT/archive/refs/heads/main.zip">Source ZIP</a> · <a href="docs/build.md">Build from source</a> · <a href="LICENSE">MIT license</a>
 </p>
 
+## Linux: what does not work yet
+
+Some tools are **greyed out** on Linux — they stay in the catalogue but cannot be
+opened (hover shows why):
+
+- **Limiter** — requires the Windows WinDivert driver.
+- **Uninstaller** — reads installed programs from the Windows registry.
+- **Restore** — wraps Windows File Recovery (`winfr.exe`).
+- **Display colour** — greyed out on Wayland sessions because Wayland does not
+  expose monitor gamma ramps (it remains available on X11).
+
+Other Linux limitations to know about:
+
+- **OS requirement:** recording and clipping use `wf-recorder` and work on
+  Hyprland/wlroots compositors; screenshots use `grim`/`slurp`/`hyprpicker`.
+- **Required system packages:** `ffmpeg`, `node`, `yt-dlp`, `wf-recorder`,
+  `grim`, `slurp`, `hyprpicker`, `wl-clipboard`, PipeWire/PulseAudio
+  (`pw-cat`/`pactl`), `onnxruntime-cpu` and an XDG desktop portal for file
+  pickers. See [docs/build-linux.md](docs/build-linux.md).
+- **Global shortcuts** are read from `/dev/input`; add your user to the
+  `input` group (`sudo gpasswd -a "$USER" input`, then log in again). Defaults
+  are `Ctrl+Alt+Shift+F8/F9/F10`; do not use `Ctrl+Alt+F1..F12` — those are
+  kernel virtual-terminal switches.
+- **OCR** needs a Tesseract language pack for each language you use
+  (`tesseract-data-ces` and `tesseract-data-eng` are installed by the build
+  guide; add `tesseract-data-<lang>` for others).
+- **Updates:** version check works, but the published installers are Windows
+  packages and cannot be installed by the Linux build.
+- **Phone / virtual devices:** Phone transfer, Wi-Fi Speaker, Virtual
+  Microphone/Camera/Display and Remote Touchpad depend on Node.js helpers and
+  phone browser permissions; camera/microphone output may need virtual audio
+  or camera devices (PipeWire virtual sink, OBS virtual camera, etc.).
+- **Screenshot:** area and whole-screen capture work; the Windows overlay's
+  single-pixel `C` shortcut and click-a-window selection are not wired.
+- **Floating overlays:** QUANT Island / Portal / Deck / Pulse / Pocket and the
+  floating recording badge are previews/placeholders on Linux; recording status
+  is shown in the main window and sidebar.
+- **Window manager:** on Hyprland window sizes and positions are applied via
+  `hyprctl`; the window close button quits the app directly. Hyprland's config
+  may suppress maximize, and Hyprland does not support minimize.
+
 ## One app, two layouts
 
 Press <kbd>Ctrl</kbd> + <kbd>M</kbd> to switch at any time. Both layouts include all 99 tools.
