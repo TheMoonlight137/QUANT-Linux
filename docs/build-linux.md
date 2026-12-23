@@ -87,13 +87,13 @@ cargo run --release
 
 ### Known limitations on Linux
 
-- **Display colour / gamma:** uses XRandR gamma ramps; Wayland compositors
-  generally do not expose monitor gamma, so adjusting a Wayland output reports
-  that the monitor cannot be changed.
-- **Limiter:** the Windows traffic limiter uses WinDivert; on Linux the panel is
-  present but reports that limiting is unavailable.
-- **Uninstaller / file recovery:** still target Windows registry entries and
-  Windows File Recovery, so they list no items / do not launch recovery on Linux.
+- **Greyed-out tools:** tools that cannot work on Linux are dimmed and not
+  clickable in the catalogue (hover shows why):
+  - **Limiter** — requires the Windows WinDivert driver.
+  - **Uninstaller** — reads the Windows registry.
+  - **Restore** — wraps Windows File Recovery (winfr.exe).
+  - **Display colour** — on Wayland sessions; Wayland does not expose monitor
+    gamma ramps (it remains available on X11 sessions).
 - **Floating badges / Island / Pocket / Portal surfaces:** the Wayland layer
   overlay is not implemented; the island previews are placeholders and the
   recording/clip status is shown in the main window and sidebar.

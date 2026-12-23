@@ -415,6 +415,26 @@ fn scroll(ui: &mut Ui, key: impl std::hash::Hash, reset: bool, draw: impl FnOnce
 }
 impl App {
     pub(super) fn open_tool(&mut self, i: usize) {
+        if let Some(key) = self.items[i]["id"].as_str().and_then(quant::engine::linux_unavailable) {
+            let en = self.p.en;
+            self.notice = tr(
+                en,
+                match key {
+                    "limiter" => "Limiter vyžaduje Windows WinDivert.",
+                    "uninstall" => "Odinstalace používá registry Windows.",
+                    "restore" => "Obnova vyžaduje Windows File Recovery.",
+                    _ => "Barvy monitoru nejsou ve Waylandu dostupné.",
+                },
+                match key {
+                    "limiter" => "Limiter requires Windows WinDivert.",
+                    "uninstall" => "Uninstaller uses the Windows registry.",
+                    "restore" => "Recovery requires Windows File Recovery.",
+                    _ => "Monitor colour is not available on Wayland.",
+                },
+            )
+            .into();
+            return;
+        }
         let capture = self.items[i]["id"] == "capture";
         let clips = self.items[i]["id"] == "clipping";
         self.selected = i;
@@ -1374,6 +1394,8 @@ impl App {
                     if !matches_query(t, &q) {
                         continue;
                     }
+                    let blocked = quant::engine::linux_unavailable(id);
+                    let disabled = blocked.is_some();
                     if count % n == 0 {
                         row = ui.allocate_space(vec2(ui.available_width(), h)).1;
                     }
@@ -1389,37 +1411,51 @@ impl App {
                         rect.right_top() + vec2(if small { -12. } else { -22. }, h / 2.),
                         vec2(if small { 24. } else { 30. }, 28.),
                     );
-                    let res = ui
-                        .interact(
-                            Rect::from_min_max(
-                                rect.min,
-                                rect.max - vec2(if small { 70. } else { 0. }, 0.),
-                            ),
-                            ui.id().with(id),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let hover = fade(
-                        ui,
-                        rect,
-                        if small { BG } else { PANEL },
-                        &res,
-                        if small { 7 } else { 13 },
+                    let mut res = ui.interact(
+                        Rect::from_min_max(
+                            rect.min,
+                            rect.max - vec2(if small { 70. } else { 0. }, 0.),
+                        ),
+                        ui.id().with(id),
+                        if disabled { Sense::hover() } else { Sense::click() },
                     );
+                    if !disabled {
+                        res = res.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let hover = if disabled {
+                        ui.painter().rect_filled(
+                            rect,
+                            if small { 7 } else { 13 },
+                            if small { BG } else { PANEL },
+                        );
+                        0.
+                    } else {
+                        fade(
+                            ui,
+                            rect,
+                            if small { BG } else { PANEL },
+                            &res,
+                            if small { 7 } else { 13 },
+                        )
+                    };
                     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                     let group = if t["category"] == "online" && id.ends_with("audio") {
                         "audio"
                     } else {
                         t["group"].as_str().unwrap_or("")
                     };
-                    let tint = match group {
-                        "audio" => Color32::from_rgb(240, 185, 119),
-                        "video" => Color32::from_rgb(133, 188, 255),
-                        "utils" => DEFAULT_ACCENT,
-                        "time" => Color32::from_rgb(114, 216, 224),
-                        "text" => Color32::from_rgb(188, 178, 255),
-                        _ if t["category"] == "images" => Color32::from_rgb(218, 162, 241),
-                        _ => Color32::from_rgb(252, 156, 165),
+                    let tint = if disabled {
+                        Color32::from_rgb(92, 92, 104)
+                    } else {
+                        match group {
+                            "audio" => Color32::from_rgb(240, 185, 119),
+                            "video" => Color32::from_rgb(133, 188, 255),
+                            "utils" => DEFAULT_ACCENT,
+                            "time" => Color32::from_rgb(114, 216, 224),
+                            "text" => Color32::from_rgb(188, 178, 255),
+                            _ if t["category"] == "images" => Color32::from_rgb(218, 162, 241),
+                            _ => Color32::from_rgb(252, 156, 165),
+                        }
                     };
                     if !small {
                         p.rect_filled(
@@ -1511,6 +1547,30 @@ impl App {
                             Color32::from_rgb(145, 145, 159).lerp_to_gamma(RED, badge_hover)
                         },
                     );
+                    if let Some(key) = blocked {
+                        let reason = tr(
+                            en,
+                            match key {
+                                "limiter" => "Vyžaduje Windows WinDivert.",
+                                "uninstall" => "Používá registry Windows.",
+                                "restore" => "Vyžaduje Windows File Recovery.",
+                                _ => "Wayland neumožňuje změnu barev monitoru.",
+                            },
+                            match key {
+                                "limiter" => "Requires Windows WinDivert.",
+                                "uninstall" => "Uses the Windows registry.",
+                                "restore" => "Requires Windows File Recovery.",
+                                _ => "Wayland does not expose monitor colour controls.",
+                            },
+                        );
+                        controls::tooltip(
+                            &res,
+                            &format!(
+                                "{} · {reason}",
+                                tr(en, "Na Linuxu není dostupné", "Not available on Linux")
+                            ),
+                        );
+                    }
                     let origin = rect.min
                         + if small {
                             vec2(32., h / 2. - 9.)
@@ -1537,14 +1597,22 @@ impl App {
                             } else {
                                 14.
                             },
-                            TEXT,
+                            if disabled {
+                                Color32::from_rgb(116, 116, 128)
+                            } else {
+                                TEXT
+                            },
                             true,
                         ),
                         (
                             sub,
                             origin + vec2(0., if small { 18. } else { 22. }),
                             if screen.x >= 900. && !small { 13. } else { 12. },
-                            MUTED,
+                            if disabled {
+                                Color32::from_rgb(86, 86, 98)
+                            } else {
+                                MUTED
+                            },
                             false,
                         ),
                     ] {
@@ -1560,12 +1628,20 @@ impl App {
                         }
                         cp.galley(pos, g, color);
                     }
-                    let fav_btn = ui
-                        .interact(star, ui.id().with(("star", id)), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let hover = ui
-                        .ctx()
-                        .animate_bool(fav_btn.id.with("glow"), fav_btn.hovered());
+                    let mut fav_btn = ui.interact(
+                        star,
+                        ui.id().with(("star", id)),
+                        if disabled { Sense::hover() } else { Sense::click() },
+                    );
+                    if !disabled {
+                        fav_btn = fav_btn.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let hover = if disabled {
+                        0.
+                    } else {
+                        ui.ctx()
+                            .animate_bool(fav_btn.id.with("glow"), fav_btn.hovered())
+                    };
                     if hover > 0. {
                         p.rect_filled(star, 7, Color32::from_rgb(41, 41, 47).gamma_multiply(hover));
                     }
@@ -1574,7 +1650,9 @@ impl App {
                         if has { "starred" } else { "favorites" },
                         star.center(),
                         (if small { 15. } else { 18. }) * (1. + 0.10 * hover),
-                        if has {
+                        if disabled {
+                            Color32::from_rgb(70, 70, 80)
+                        } else if has {
                             Color32::from_rgb(255, 205, 118)
                         } else {
                             Color32::from_rgb(145, 145, 159).lerp_to_gamma(TEXT, hover)

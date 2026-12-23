@@ -87,6 +87,27 @@ pub fn tools() -> PathBuf {
     }
     dir
 }
+/// Tools that are present in the catalogue but cannot work on Linux.
+/// The UI greys these out instead of opening a dead panel.
+#[cfg(not(windows))]
+pub fn linux_unavailable(id: &str) -> Option<&'static str> {
+    match id {
+        // Traffic shaping uses the Windows WinDivert driver.
+        "limiter" => Some("limiter"),
+        // Lists and uninstalls entries from the Windows registry.
+        "uninstall" => Some("uninstall"),
+        // Wraps Windows File Recovery (winfr.exe).
+        "restore" => Some("restore"),
+        // Wayland compositors do not expose monitor gamma ramps.
+        "display" if std::env::var_os("WAYLAND_DISPLAY").is_some() => Some("display"),
+        _ => None,
+    }
+}
+#[cfg(windows)]
+pub fn linux_unavailable(_id: &str) -> Option<&'static str> {
+    None
+}
+
 /// Bundled copy next to QUANT.exe first, otherwise whatever the system PATH provides.
 pub fn tool(name: &str) -> PathBuf {
     let bundled = tools().join(name);
