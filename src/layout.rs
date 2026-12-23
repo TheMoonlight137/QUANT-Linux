@@ -9,6 +9,109 @@ pub const TEXT: Color32 = Color32::from_rgb(247, 247, 250);
 pub const MUTED: Color32 = Color32::from_rgb(182, 182, 191);
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(96, 229, 160);
 pub const RED: Color32 = Color32::from_rgb(255, 116, 126);
+/// Hyprland exposes no Wayland request to resize a stateful toplevel, so
+/// QUANT sizes/moves its own floating window through the compositor IPC.
+#[cfg(not(windows))]
+fn hypr_dispatch(expr: &str) -> bool {
+    std::process::Command::new("hyprctl")
+        .args(["dispatch", expr])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+#[cfg(not(windows))]
+fn hypr_available() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && std::process::Command::new("hyprctl")
+            .arg("version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+#[cfg(not(windows))]
+struct OwnWindow {
+    address: String,
+    at: [i32; 2],
+    size: [i32; 2],
+    floating: bool,
+}
+#[cfg(not(windows))]
+fn own_hypr_window() -> Option<OwnWindow> {
+    let pid = std::process::id();
+    let out = std::process::Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let list = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).ok()?;
+    let item = list
+        .iter()
+        .find(|c| {
+            c["pid"].as_u64() == Some(pid as u64)
+                && (c["title"].as_str() == Some("QUANT") || c["mapped"].as_bool() == Some(true))
+        })?;
+    let address = item["address"].as_str()?.to_owned();
+    let at = [
+        item["at"][0].as_i64()? as i32,
+        item["at"][1].as_i64()? as i32,
+    ];
+    let size = [
+        item["size"][0].as_i64()? as i32,
+        item["size"][1].as_i64()? as i32,
+    ];
+    Some(OwnWindow {
+        address,
+        at,
+        size,
+        floating: item["floating"].as_bool().unwrap_or(false),
+    })
+}
+#[cfg(not(windows))]
+fn hypr_apply_geometry(size: Vec2, saved: Option<Pos2>) -> bool {
+    let Some(win) = own_hypr_window() else { return false };
+    let w = size.x.round().max(476.) as i32;
+    let h = size.y.round().max(300.) as i32;
+    let windows = super::monitors();
+    let (cx, cy) = (win.at[0] + win.size[0] / 2, win.at[1] + win.size[1] / 2);
+    let mon = windows
+        .iter()
+        .find(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+        .or_else(|| windows.first())
+        .copied()
+        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+    let (mut x, mut y) = match saved {
+        Some(p) => (p.x.round() as i32, p.y.round() as i32),
+        // Center like the Windows window anchor does on first use.
+        None => (
+            mon.left + ((mon.right - mon.left - w) / 2).max(0),
+            mon.top + ((mon.bottom - mon.top - h) / 2).max(0),
+        ),
+    };
+    // Keep the whole window inside the monitor it is on.
+    x = x.clamp(mon.left, (mon.right - w).max(mon.left));
+    y = y.clamp(mon.top, (mon.bottom - h).max(mon.top));
+    let a = &win.address;
+    let win_arg = format!("window=\"address:{a}\"");
+    let mut ok = true;
+    if !win.floating {
+        ok &= hypr_dispatch(&format!("hl.dsp.window.float({{action=\"set\",{win_arg}}})"));
+    }
+    ok &= hypr_dispatch(&format!(
+        "hl.dsp.window.fullscreen({{mode=\"fullscreen\",action=\"unset\",{win_arg}}})"
+    ));
+    ok &= hypr_dispatch(&format!(
+        "hl.dsp.window.fullscreen({{mode=\"maximized\",action=\"unset\",{win_arg}}})"
+    ));
+    ok &= hypr_dispatch(&format!(
+        "hl.dsp.window.resize({{x={w},y={h},{win_arg}}})"
+    ));
+    ok &= hypr_dispatch(&format!(
+        "hl.dsp.window.move({{x={x},y={y},{win_arg}}})"
+    ));
+    ok
+}
 static ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 /// The accent colour. Green unless the user picked another one.
 pub fn green() -> Color32 {
@@ -345,14 +448,29 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         }
         self.p.compact = !self.p.compact;
-        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
         let size = if self.p.compact {
             vec2(476., 300.)
         } else {
             Vec2::from(self.p.size).max(vec2(580., 340.))
         };
-        self.animate = Some((Instant::now(), r.size(), size));
         let saved = self.p.positions[self.p.compact as usize].map(Pos2::from);
+        #[cfg(not(windows))]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if hypr_available() {
+                // Compositor-driven resize; winit request_inner_size is ignored
+                // for stateful Wayland toplevels and leaks the old max-size hint.
+                let _ = hypr_apply_geometry(size, saved);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            }
+            self.animate = None;
+            ctx.request_repaint();
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = r;
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+        self.animate = Some((Instant::now(), r.size(), size));
         if let Some(at) = self.window_anchor(saved, size) {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(at))
         }
@@ -848,7 +966,13 @@ impl App {
                         self.vision.pause();
                         self.mixer.stop_listening();
                         self.phone.stop();
-                        if self.tray.is_some() {
+                        #[cfg(windows)]
+                        let to_tray = self.tray.is_some() && !self.a.quit.load(SeqCst);
+                        // On Linux the close button quits: a StatusNotifier tray
+                        // icon may not be visible in every desktop/bar.
+                        #[cfg(not(windows))]
+                        let to_tray = false;
+                        if to_tray {
                             self.preview = None;
                             self.cancel_bind();
                             self.a.visible(false)
@@ -1534,6 +1658,34 @@ impl App {
         if self.hello {
             self.hello_ui(ctx);
             return;
+        }
+        if !self.win_synced {
+            let synced = {
+                #[cfg(not(windows))]
+                {
+                    if std::env::var_os("WAYLAND_DISPLAY").is_some() && hypr_available() {
+                        let size = if self.p.compact {
+                            vec2(476., 300.)
+                        } else {
+                            Vec2::from(self.p.size).max(vec2(580., 340.))
+                        };
+                        let saved = self.p.positions[self.p.compact as usize].map(Pos2::from);
+                        hypr_apply_geometry(size, saved)
+                    } else {
+                        true
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    true
+                }
+            };
+            if synced || self.win_sync_tries > 100 {
+                self.win_synced = true;
+            } else {
+                self.win_sync_tries = self.win_sync_tries.saturating_add(1);
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
         }
         if let Some((start, a, b)) = self.animate {
             // Follows the chosen speed. 0.18 s with the default animations.

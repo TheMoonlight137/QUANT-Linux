@@ -575,6 +575,8 @@ struct App {
     share: share::Panel,
     shot: shot::Panel,
     animate: Option<(Instant, Vec2, Vec2)>,
+    win_synced: bool,
+    win_sync_tries: u8,
 }
 impl App {
     fn new(cc: &eframe::CreationContext, p: Prefs) -> Self {
@@ -679,6 +681,8 @@ impl App {
             share: Default::default(),
             shot: Default::default(),
             animate: None,
+            win_synced: false,
+            win_sync_tries: 0,
         };
         app.page = "tools".into();
         if app.p.look.start != "tools" && ["favorites", "library", "clipping", "capture"].contains(&app.p.look.start.as_str()) {
@@ -867,7 +871,13 @@ impl eframe::App for App {
             self.mixer.stop_listening();
             self.close_preview();
             self.cancel_bind();
-            if self.tray.is_some() && !self.a.quit.load(SeqCst) {
+            #[cfg(windows)]
+            let hide_to_tray = self.tray.is_some() && !self.a.quit.load(SeqCst);
+            // On Linux (especially Hyprland where no StatusNotifier icon may be
+            // visible) the close button quits instead of hiding with no way back.
+            #[cfg(not(windows))]
+            let hide_to_tray = false;
+            if hide_to_tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.a.visible(false)
             } else {
@@ -1141,12 +1151,16 @@ fn main() -> eframe::Result {
         p.toured = false;
     }
     p.folder = system::shell_path(&p.folder);
+    // winit's Wayland backend keeps the old max-size hint after a
+    // non-resizable window becomes resizable, locking it forever. Keep the
+    // Wayland window resizable and size it through the compositor instead.
+    let wayland = cfg!(not(windows)) && std::env::var_os("WAYLAND_DISPLAY").is_some();
     let mut viewport = ViewportBuilder::default()
         .with_title(title)
         .with_visible(!autostart_launch() || hello_launch(&p))
         .with_icon(logo())
         .with_decorations(false)
-        .with_resizable(!p.compact)
+        .with_resizable(!p.compact || wayland)
         .with_min_inner_size([476., 300.])
         .with_inner_size(if p.compact { [476., 300.] } else { p.size });
     if p.pinned {

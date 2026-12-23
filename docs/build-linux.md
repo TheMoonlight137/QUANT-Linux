@@ -102,3 +102,6 @@ cargo run --release
   Linux.
 - **Hide QUANT while recording:** hiding uses the windowing backend's hide
   command; restore through the tray icon or a shortcut.
+- **Window geometry on Hyprland:** the compact/expanded sizes and saved positions
+  are applied through `hyprctl` because Wayland does not let a client resize a
+  stateful toplevel. The window close button quits the app directly on Linux.
