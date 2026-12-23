@@ -1404,6 +1404,10 @@ impl App {
             self.shot_ui(ui);
             return;
         }
+        if ty == "streamdock" {
+            self.streamdock.ui(ui, en);
+            return;
+        }
         if ty == "phone" {
             self.phone_ui(ui);
             return;

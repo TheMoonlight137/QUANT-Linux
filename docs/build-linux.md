@@ -84,6 +84,7 @@ cargo run --release
 | Trash | Freedesktop trash in `~/.local/share/Trash`, including files on other mounts. |
 | Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via libayatana-appindicator. |
 | Updates | Version check works, but the published installers are Windows packages; installing an update on Linux fails gracefully. |
+| Stream Dock | Extra Linux tool that edits OpenDeck profiles (`~/.config/opendeck/profiles`) and restarts OpenDeck. It can bind buttons to Run Command, Open URL, or QUANT presets via the local socket at `~/.config/quant/quant.sock` (`QUANT --clip/--record/--replay/--screenshot`). |
 
 ### Known limitations on Linux
 

@@ -23,6 +23,7 @@ mod shot;
 mod sorter;
 mod sound;
 mod storage;
+mod streamdock;
 mod suite;
 mod tools;
 mod updates;
@@ -574,6 +575,7 @@ struct App {
     sorter: sorter::Panel,
     share: share::Panel,
     shot: shot::Panel,
+    streamdock: streamdock::Panel,
     animate: Option<(Instant, Vec2, Vec2)>,
     win_synced: bool,
     win_sync_tries: u8,
@@ -680,6 +682,7 @@ impl App {
             sorter: Default::default(),
             share: Default::default(),
             shot: Default::default(),
+            streamdock: Default::default(),
             animate: None,
             win_synced: false,
             win_sync_tries: 0,
@@ -716,6 +719,8 @@ impl App {
         if autostart_launch() && !app.notice.is_empty() {
             app.a.visible(true)
         }
+        #[cfg(not(windows))]
+        start_ipc(app.a.clone());
         app
     }
     fn events(&mut self) {
@@ -955,6 +960,8 @@ impl eframe::App for App {
         self.cancel.store(true, SeqCst);
         capture::shutdown(&self.a.hub);
         let _ = Keys.unregister_all();
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(ipc_path());
         self.persist()
     }
 }
@@ -1060,6 +1067,93 @@ fn check_bundle() -> bool {
 }
 
 
+/// Local control socket used by stream-dock buttons (`QUANT --clip`, ...).
+#[cfg(not(windows))]
+fn ipc_path() -> PathBuf {
+    dir().join("quant.sock")
+}
+#[cfg(not(windows))]
+fn start_ipc(a: AppHandle) {
+    use std::io::{BufRead, Write};
+    let path = ipc_path();
+    let _ = fs::create_dir_all(dir());
+    let _ = fs::remove_file(&path);
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = std::io::BufReader::new(clone);
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let a = a.clone();
+            let result = match line.trim() {
+                "clip" => capture::dispatch(&a, "clip"),
+                "record" => capture::dispatch(&a, "record"),
+                "replay" => capture::dispatch(&a, "replay"),
+                "screenshot" => {
+                    shot::start(&a, shot::Mode::Screen, true);
+                    Ok(())
+                }
+                "show" => {
+                    a.visible(true);
+                    Ok(())
+                }
+                "quit" => {
+                    a.quit.store(true, SeqCst);
+                    a.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    Ok(())
+                }
+                _ => Err("unknown".to_string()),
+            };
+            let reply = match result {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("error: {e}"),
+            };
+            let _ = writeln!(stream, "{reply}");
+        }
+    });
+}
+#[cfg(not(windows))]
+fn cli_trigger() -> Option<i32> {
+    use std::io::{Read, Write};
+    let flag = std::env::args_os().skip(1).find_map(|arg| {
+        let s = arg.to_str()?;
+        match s {
+            "--clip" | "--record" | "--replay" | "--screenshot" | "--show" | "--quit" => {
+                Some(s.trim_start_matches('-').to_owned())
+            }
+            _ => None,
+        }
+    })?;
+    let path = ipc_path();
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
+        eprintln!("QUANT is not running ({} not found)", path.display());
+        return Some(1);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    if writeln!(stream, "{flag}").is_err() {
+        return Some(1);
+    }
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    if reply.trim() == "ok" {
+        Some(0)
+    } else {
+        eprintln!("{}", reply.trim());
+        Some(1)
+    }
+}
+#[cfg(windows)]
+fn cli_trigger() -> Option<i32> {
+    None
+}
+
 /// Returns true when another QUANT instance already owns the session lock.
 /// `--updated` replaces a stale older process, mirroring the Windows updater.
 #[cfg(not(windows))]
@@ -1095,6 +1189,9 @@ fn main() -> eframe::Result {
     }
     if std::env::args_os().any(|a| a == "--check-package") {
         std::process::exit(if check_bundle() { 0 } else { 2 });
+    }
+    if let Some(code) = cli_trigger() {
+        std::process::exit(code);
     }
     let title = "QUANT";
     #[cfg(windows)]

@@ -61,7 +61,10 @@ pub(super) fn mock() -> App {
         sorter: Default::default(),
         share: Default::default(),
         shot: Default::default(),
+        streamdock: Default::default(),
         animate: None,
+        win_synced: false,
+        win_sync_tries: 0,
     }
 }
 #[test]
@@ -71,7 +74,7 @@ fn screens() {
     for en in [false, true] {
         a.p.en = en;
         a.items = catalog(en);
-        assert_eq!(a.items.len(), 99);
+        assert_eq!(a.items.len(), 100);
         for id in ["island", "portal", "deck", "pulse", "pocket"] {
             assert!(!a.items.iter().any(|t| t["id"] == id));
         }

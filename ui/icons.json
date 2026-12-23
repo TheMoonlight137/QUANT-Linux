@@ -137,5 +137,6 @@
   "twittervideo": "<path d=\"M3 3h5l13 18h-5zM21 3l-7.5 8.5M3 21l7.5-8.5\"/>",
   "streamableaudio": "<path d=\"M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4\"/>",
   "dailymotionaudio": "<path d=\"M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4\"/>",
-  "twitteraudio": "<path d=\"M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4\"/>"
+  "twitteraudio": "<path d=\"M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4\"/>",
+  "streamdock": "<path d=\"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z\"/>"
 }

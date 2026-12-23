@@ -1427,5 +1427,14 @@
     "tags": "screenshot snimek obrazovky snip vystrizek print screen capture area region color picker kapatko barva hex",
     "group": "photo",
     "category": "images"
+  },
+  {
+    "id": "streamdock",
+    "title": "Stream Dock",
+    "sub": "Přiřadit tlačítka OpenDeck",
+    "type": "streamdock",
+    "tags": "stream dock opendeck deck ajazz akp03 streamdeck buttons macros hotkeys tlačítka",
+    "group": "utils",
+    "category": "other"
   }
 ]
