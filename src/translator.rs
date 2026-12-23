@@ -131,7 +131,7 @@ impl Languages {
                 lang: self.source.clone(),
             });
         }
-        let mut child = engine::hidden(Command::new(engine::tools().join("node.exe")))
+        let mut child = engine::hidden(Command::new(engine::tool("node.exe")))
             .env_remove("NODE_OPTIONS")
             .args(["-e", include_str!("../ui/translate.cjs")])
             .stdin(Stdio::piped())

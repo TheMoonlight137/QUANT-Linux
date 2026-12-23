@@ -13,15 +13,17 @@ path="src/main.rs"
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(windows)'.build-dependencies]
 winresource="0.1"
 
 [dependencies]
-arboard={version="3.7",default-features=false,features=["image-data"]}
+arboard={version="3.7",default-features=false,features=["image-data","wayland-data-control"]}
 rcgen="0.13"
 nnnoiseless={version="0.5",default-features=false}
 raw-window-handle="0.6"
 
-eframe = { path = "vendor/eframe", version = "0.31.1", default-features = false, features = ["glow","default_fonts"] }
+eframe = { path = "vendor/eframe", version = "0.31.1", default-features = false, features = ["glow","default_fonts","wayland","x11"] }
 tray-icon = {version="0.27",default-features=false}
 global-hotkey="0.8"
 resvg={version="0.45",default-features=false}
@@ -33,13 +35,9 @@ rand="0.8"
 rustfft="6.4"
 sha2="0.10"
 
-windows = { version = "0.62", features = ["Media_Ocr","Graphics_Imaging","Storage_Streams","Globalization","Foundation","Foundation_Collections","Win32_UI_Shell","Win32_System_Com","Win32_System_Variant","Win32_System_Com_StructuredStorage","Win32_Media_MediaFoundation","Win32_Media_Audio","Win32_Media_Audio_Endpoints","Win32_Media_KernelStreaming"] }
-wasapi = "0.28"
-httparse = "1"
-if-addrs = "0.16"
-windows-sys = { version = "0.61", features=["Win32_System_DataExchange","Win32_System_Memory","Win32_Storage_FileSystem","Win32_UI_Shell_Common","Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_Security","Win32_System_Registry","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_UI_ColorSystem","Win32_System_SystemInformation","Win32_System_LibraryLoader"] }
-
-rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+httparse="1"
+if-addrs="0.16"
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -48,6 +46,16 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 qrcode = { version = "0.14", default-features = false }
 tempfile = "3"
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Media_Ocr","Graphics_Imaging","Storage_Streams","Globalization","Foundation","Foundation_Collections","Win32_UI_Shell","Win32_System_Com","Win32_System_Variant","Win32_System_Com_StructuredStorage","Win32_Media_MediaFoundation","Win32_Media_Audio","Win32_Media_Audio_Endpoints","Win32_Media_KernelStreaming"] }
+wasapi = "0.28"
+windows-sys = { version = "0.61", features=["Win32_System_DataExchange","Win32_System_Memory","Win32_Storage_FileSystem","Win32_UI_Shell_Common","Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_Security","Win32_System_Registry","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_UI_ColorSystem","Win32_System_SystemInformation","Win32_System_LibraryLoader"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+tray-icon = {version="0.27",features=["libappindicator"]}
+arboard={version="3.7",default-features=false,features=["image-data","wayland-data-control"]}
+
 [dev-dependencies]
 winit = { version = "0.30.13", default-features = false }
 
@@ -55,7 +63,3 @@ winit = { version = "0.30.13", default-features = false }
 opt-level = 2
 lto = false
 strip = true
-
-
-
-

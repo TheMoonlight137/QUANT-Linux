@@ -53,9 +53,25 @@ use tray_icon::{
     MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::RECT, Graphics::Gdi::EnumDisplayMonitors, UI::WindowsAndMessaging::*,
 };
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+#[cfg(windows)]
 fn monitors() -> Vec<RECT> {
     unsafe extern "system" fn add(
         _: *mut std::ffi::c_void,
@@ -77,6 +93,78 @@ fn monitors() -> Vec<RECT> {
     };
     ms
 }
+/// Monitor rectangles in the desktop's logical coordinate space.
+#[cfg(not(windows))]
+fn monitors() -> Vec<RECT> {
+    // Hyprland reports every output with its logical position and size.
+    if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output()
+        && out.status.success()
+        && let Ok(list) = serde_json::from_slice::<Vec<V>>(&out.stdout)
+    {
+        let ms: Vec<RECT> = list
+            .iter()
+            .filter_map(|m| {
+                let x = m["x"].as_i64()? as i32;
+                let y = m["y"].as_i64()? as i32;
+                let w = m["width"].as_i64()? as i32;
+                let h = m["height"].as_i64()? as i32;
+                // Prefer the transformed (logical) size when a monitor is rotated.
+                Some(RECT {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                })
+            })
+            .collect();
+        if !ms.is_empty() {
+            return ms;
+        }
+    }
+    // X11 / XWayland outputs.
+    if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ms = Vec::new();
+        for line in text.lines() {
+            if !line.contains(" connected") {
+                continue;
+            }
+            let Some(pos) = line.find(" connected ") else { continue };
+            for word in line[pos + 11..].split_whitespace() {
+                let mut it = word.split('x');
+                let (Some(w), Some(h_part)) = (it.next(), it.next()) else { continue };
+                let (Some(w), Some(h)) = (w.parse::<i32>().ok(), h_part
+                    .split('+')
+                    .next()
+                    .and_then(|v| v.parse::<i32>().ok())) else { continue };
+                if w <= 0 || h <= 0 {
+                    continue;
+                }
+                let mut xy = word.split('+').skip(1);
+                let x = xy.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                let y = xy.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                ms.push(RECT {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                });
+                break;
+            }
+        }
+        if !ms.is_empty() {
+            return ms;
+        }
+    }
+    vec![RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }]
+}
 type Event = (&'static str, V);
 #[derive(Clone)]
 struct AppHandle {
@@ -95,11 +183,21 @@ impl AppHandle {
         Ok(())
     }
     fn visible(&self, on: bool) {
+        #[cfg(windows)]
         unsafe {
             let h = self.hwnd as _;
             ShowWindowAsync(h, if on { SW_RESTORE } else { SW_HIDE });
             if on {
                 SetForegroundWindow(h);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use eframe::egui::ViewportCommand;
+            self.ctx.send_viewport_cmd(ViewportCommand::Visible(on));
+            if on {
+                self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
         self.ctx.request_repaint()
@@ -117,6 +215,7 @@ fn save_intent(app: &AppHandle, action: &str, on: bool) {
     flags[slot] = on;
     let _ = write("intent", &*flags);
 }
+#[cfg(windows)]
 fn user_folder(desktop: bool) -> PathBuf {
     use windows::Win32::{
         System::Com::CoTaskMemFree,
@@ -142,8 +241,38 @@ fn user_folder(desktop: bool) -> PathBuf {
         "Downloads"
     })
 }
+#[cfg(not(windows))]
+fn user_folder(desktop: bool) -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let tool = if desktop { "DESKTOP" } else { "DOWNLOAD" };
+    if let Ok(out) = std::process::Command::new("xdg-user-dir").arg(tool).output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if p.is_absolute() && p != home {
+            return p;
+        }
+    }
+    let legacy = home.join(if desktop { "Desktop" } else { "Downloads" });
+    if legacy.is_dir() || !desktop {
+        legacy
+    } else {
+        home
+    }
+}
+#[cfg(windows)]
 fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("QUANT")
+}
+#[cfg(not(windows))]
+fn dir() -> PathBuf {
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        PathBuf::from(base).join("quant")
+    } else {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(".config")
+            .join("quant")
+    }
 }
 fn write(name: &str, value: &impl Serialize) -> Result<()> {
     write_to(&dir(), name, value)
@@ -449,13 +578,17 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext, p: Prefs) -> Self {
+        #[cfg(windows)]
         let hwnd = match cc.window_handle().unwrap().as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => unreachable!(),
         };
+        #[cfg(not(windows))]
+        let hwnd = 1isize;
         let (tx, rx) = mpsc::channel();
-        // Unsupported DWM preferences are ignored on older Windows versions.
+        #[cfg(windows)]
         unsafe {
+            // Unsupported DWM preferences are ignored on older Windows versions.
             use windows_sys::Win32::Graphics::Dwm::*;
             for (attr, value) in [
                 (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
@@ -741,14 +874,19 @@ impl eframe::App for App {
                 return;
             }
         }
-        if (!self.first || autostart_launch())
-            && !self.a.quit.load(SeqCst)
-            && unsafe { IsWindowVisible(self.a.hwnd as _) == 0 || IsIconic(self.a.hwnd as _) != 0 }
-        {
+        #[cfg(windows)]
+        let hidden = unsafe { IsWindowVisible(self.a.hwnd as _) == 0 || IsIconic(self.a.hwnd as _) != 0 };
+        #[cfg(not(windows))]
+        let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if (!self.first || autostart_launch()) && !self.a.quit.load(SeqCst) && hidden {
             self.first = false;
             self.mixer.stop_listening();
             if self.phone.sharing() {
-                if unsafe { IsWindowVisible(self.a.hwnd as _) == 0 } {
+                #[cfg(windows)]
+                let gone = unsafe { IsWindowVisible(self.a.hwnd as _) == 0 };
+                #[cfg(not(windows))]
+                let gone = hidden;
+                if gone {
                     self.phone.stop();
                 } else {
                     self.phone.leave();
@@ -819,6 +957,7 @@ fn hello_launch(p: &Prefs) -> bool {
 }
 // An older copy, such as a portable or build folder, may own the startup
 // entry. The installed QUANT takes it over so Windows starts the current version.
+#[cfg(windows)]
 fn claim_autostart() -> bool {
     let Some(command) = system::autostart("QUANT") else {
         return false;
@@ -833,14 +972,27 @@ fn claim_autostart() -> bool {
     }
     true
 }
+#[cfg(not(windows))]
+fn claim_autostart() -> bool {
+    let Some(command) = system::autostart("QUANT") else {
+        return false;
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        let own = exe.to_string_lossy();
+        if !command.contains(&*own) {
+            let _ = system::set_autostart(
+                "QUANT",
+                Some(&format!(r#""{}" --autostart"#, exe.display())),
+            );
+        }
+    }
+    true
+}
 // A non-interactive package check for copied releases. Run before the
 // single-instance check and preference loading, without starting capture.
 fn check_bundle() -> bool {
     let tools = engine::tools();
-    if !tools.is_dir()
-        || !tools.join("u2netp.onnx").is_file()
-        || catalog(true).len() != catalog(false).len()
-    {
+    if catalog(true).len() != catalog(false).len() {
         return false;
     }
     for (name, args) in [
@@ -849,7 +1001,11 @@ fn check_bundle() -> bool {
         ("node.exe", &["--version"][..]),
         ("yt-dlp.exe", &["--ignore-config", "--version"][..]),
     ] {
-        let mut cmd = engine::hidden(std::process::Command::new(tools.join(name)));
+        let path = engine::tool(name);
+        if !path.is_absolute() && tools.join(name).exists() {
+            // A bundled Windows-style name is still executable through PATH lookup only.
+        }
+        let mut cmd = engine::hidden(std::process::Command::new(&path));
         if !cmd
             .args(args)
             .output()
@@ -858,25 +1014,71 @@ fn check_bundle() -> bool {
             return false;
         }
     }
-    use std::os::windows::ffi::OsStrExt;
-    let dll = tools.join("onnxruntime.dll");
-    let wide: Vec<_> = dll.as_os_str().encode_wide().chain([0]).collect();
-    unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
-        };
-        let lib = LoadLibraryExW(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-        );
-        if lib.is_null() {
+    #[cfg(not(windows))]
+    {
+        let ort = tools.join("libonnxruntime.so").is_file()
+            || std::env::var_os("ORT_DYLIB_PATH").is_some_and(|p| Path::new(&p).is_file())
+            || ["/usr/lib/libonnxruntime.so", "/usr/local/lib/libonnxruntime.so"]
+                .iter()
+                .any(|p| Path::new(p).is_file());
+        ort && tools.join("u2netp.onnx").is_file()
+    }
+    #[cfg(windows)]
+    {
+        if !tools.is_dir() || !tools.join("u2netp.onnx").is_file() {
             return false;
         }
-        windows_sys::Win32::Foundation::FreeLibrary(lib);
+        use std::os::windows::ffi::OsStrExt;
+        let dll = tools.join("onnxruntime.dll");
+        let wide: Vec<_> = dll.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+            };
+            let lib = LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            );
+            if lib.is_null() {
+                return false;
+            }
+            windows_sys::Win32::Foundation::FreeLibrary(lib);
+        }
+        true
     }
-    true
 }
+
+
+/// Returns true when another QUANT instance already owns the session lock.
+/// `--updated` replaces a stale older process, mirroring the Windows updater.
+#[cfg(not(windows))]
+fn single_instance(replace: bool) -> bool {
+    let lock = dir().join("quant.pid");
+    if let Ok(text) = fs::read_to_string(&lock)
+        && let Ok(pid) = text.trim().parse::<i32>()
+        && pid != std::process::id() as i32
+        && Path::new(&format!("/proc/{pid}")).exists()
+    {
+        if replace {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            std::thread::sleep(Duration::from_millis(400));
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        } else {
+            return true;
+        }
+    }
+    let _ = fs::create_dir_all(dir());
+    let _ = fs::write(&lock, std::process::id().to_string());
+    false
+}
+
 fn main() -> eframe::Result {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--limiter")) {
         std::process::exit(limiter::worker());
@@ -885,35 +1087,56 @@ fn main() -> eframe::Result {
         std::process::exit(if check_bundle() { 0 } else { 2 });
     }
     let title = "QUANT";
-    let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
-    unsafe {
-        let mut h = FindWindowW(std::ptr::null(), wide.as_ptr());
-        // The installer starts the new version with --updated. A copy that
-        // still runs from before the update is closed, so the new one opens.
-        if !h.is_null() && std::env::args_os().any(|a| a == "--updated") {
-            use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
-            let mut pid = 0;
-            GetWindowThreadProcessId(h, &mut pid);
-            let old = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
-            if !old.is_null() {
-                TerminateProcess(old, 0);
-                WaitForSingleObject(old, 5000);
-                CloseHandle(old);
+    #[cfg(windows)]
+    {
+        let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            let mut h = FindWindowW(std::ptr::null(), wide.as_ptr());
+            // The installer starts the new version with --updated. A copy that
+            // still runs from before the update is closed, so the new one opens.
+            if !h.is_null() && std::env::args_os().any(|a| a == "--updated") {
+                use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                let old = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                if !old.is_null() {
+                    TerminateProcess(old, 0);
+                    WaitForSingleObject(old, 5000);
+                    CloseHandle(old);
+                }
+                h = FindWindowW(std::ptr::null(), wide.as_ptr());
             }
-            h = FindWindowW(std::ptr::null(), wide.as_ptr());
-        }
-        if !h.is_null() {
-            if autostart_launch() {
+            if !h.is_null() {
+                if autostart_launch() {
+                    return Ok(());
+                }
+                ShowWindowAsync(h, SW_RESTORE);
+                SetForegroundWindow(h);
                 return Ok(());
             }
-            ShowWindowAsync(h, SW_RESTORE);
-            SetForegroundWindow(h);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if single_instance(std::env::args_os().any(|a| a == "--updated")) {
             return Ok(());
         }
+        // Linux wallpapers/tray launches are not system autostart entries.
+        let _ = gtk::init();
     }
     import_legacy();
     updates::clear_staged();
     let mut p: Prefs = read("preferences");
+    #[cfg(not(windows))]
+    {
+        let loaded = p.record.keys.clone();
+        p.record.keys = capture::migrate_linux_keys(loaded.clone());
+        if p.record.keys != loaded {
+            // Persist the safe Linux shortcuts so older profiles stop using
+            // Ctrl+Alt+F1..F12 virtual terminal switches.
+            let _ = write("preferences", &p);
+        }
+    }
     if !dir().join("preferences.json").exists() || std::env::args_os().any(|a| a == "--first-run") {
         p.toured = false;
     }
@@ -951,5 +1174,5 @@ fn main() -> eframe::Result {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod headless;

@@ -1,5 +1,12 @@
 <h1 align="center">QUANT</h1>
-<p align="center">Record game clips, translate chat and connect your phone.<br><b>99 tools in one Windows app.</b></p>
+<p align="center">Record game clips, translate chat and connect your phone.<br><b>99 tools in one app — original Windows app, ported to Linux.</b></p>
+
+> **Linux port:** builds and runs natively on Linux (developed on Arch/Hyprland).
+> See [docs/build-linux.md](docs/build-linux.md) for dependencies, limitations and
+> `./install-linux.sh`. The interface is unchanged; the backend uses `wf-recorder`,
+> `grim`/`slurp`, PipeWire/PulseAudio (`pw-cat`, `pactl`), Tesseract OCR and
+> `ffmpeg`. Global shortcuts default to `Ctrl+Alt+Shift+F8/F9/F10` on Linux because
+> `Ctrl+Alt+F1..F12` are kernel virtual-terminal switches.
 
 <p align="center">
   <a href="https://github.com/noqter/QUANT/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/noqter/QUANT?style=flat-square&amp;label=Release&amp;labelColor=19191d&amp;color=60e5a0"></a>

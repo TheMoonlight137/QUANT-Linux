@@ -19,6 +19,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, SYSTEMTIME, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
@@ -122,13 +123,30 @@ impl Default for Options {
             audio_rate: 192,
             hide: false,
             sounds: true,
-            keys: [
-                "Ctrl+Alt+F9".into(),
-                "Ctrl+Alt+F8".into(),
-                "Ctrl+Alt+F10".into(),
-                String::new(),
-                String::new(),
-            ],
+            keys: {
+                #[cfg(windows)]
+                {
+                    [
+                        "Ctrl+Alt+F9".into(),
+                        "Ctrl+Alt+F8".into(),
+                        "Ctrl+Alt+F10".into(),
+                        String::new(),
+                        String::new(),
+                    ]
+                }
+                // Ctrl+Alt+F1..F12 are VT switches handled by the kernel, so the
+                // Linux defaults add Shift and never collide with them.
+                #[cfg(not(windows))]
+                {
+                    [
+                        "Ctrl+Alt+Shift+F9".into(),
+                        "Ctrl+Alt+Shift+F8".into(),
+                        "Ctrl+Alt+Shift+F10".into(),
+                        String::new(),
+                        String::new(),
+                    ]
+                }
+            },
         }
     }
 }
@@ -369,6 +387,7 @@ impl Hub {
         s.since = None;
     }
 }
+#[cfg(windows)]
 pub(super) fn stamp() -> String {
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };
@@ -376,6 +395,10 @@ pub(super) fn stamp() -> String {
         "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
+}
+#[cfg(not(windows))]
+pub(super) fn stamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string()
 }
 // The manual recording uses the recording settings, replay uses the clip
 // settings. Never run two encoders: switching restarts the one encoder.
@@ -429,7 +452,9 @@ fn change_profile(active: &Options, current: &Options, next: Profile) -> bool {
 }
 
 // Scoped to the live monitor session. A window source already excludes QUANT.
+#[cfg(windows)]
 struct ExcludedWindow(isize);
+#[cfg(windows)]
 impl ExcludedWindow {
     fn apply(hwnd: isize, cfg: &Options) -> Result<Option<Self>> {
         if cfg.window != 0 || !cfg.exclude_quant || hwnd == 0 {
@@ -448,15 +473,49 @@ impl ExcludedWindow {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for ExcludedWindow {
     fn drop(&mut self) {
         unsafe { SetWindowDisplayAffinity(self.0 as _, WDA_NONE) };
+    }
+}
+#[cfg(not(windows))]
+struct ExcludedWindow;
+#[cfg(not(windows))]
+impl ExcludedWindow {
+    fn apply(_hwnd: isize, _cfg: &Options) -> Result<Option<Self>> {
+        Ok(None)
     }
 }
 
 fn covers(rect: [i32; 4], monitor: [i32; 4]) -> bool {
     rect.iter().zip(monitor).all(|(&x, y)| x.abs_diff(y) <= 2)
 }
+#[cfg(not(windows))]
+fn hypr_active() -> Option<serde_json::Value> {
+    std::process::Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+}
+#[cfg(not(windows))]
+fn foreground_fullscreen(window: usize, monitor: u32, _app: &AppHandle) -> bool {
+    let Some(win) = hypr_active() else { return false };
+    if win["fullscreen"].as_i64().unwrap_or(0) <= 0 {
+        return false;
+    }
+    let rect = match super::monitors().get(monitor as usize) {
+        Some(r) => *r,
+        None => return false,
+    };
+    let w = win["size"][0].as_i64().unwrap_or(0) as i32;
+    let h = win["size"][1].as_i64().unwrap_or(0) as i32;
+    let _ = window;
+    w >= rect.right - rect.left && h >= rect.bottom - rect.top
+}
+#[cfg(windows)]
 fn foreground_fullscreen(window: usize, monitor: u32, _app: &AppHandle) -> bool {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{
@@ -498,7 +557,7 @@ fn foreground_fullscreen(window: usize, monitor: u32, _app: &AppHandle) -> bool 
     }
 }
 // Launchers, editors and tools that sit next to games or in a game library.
-const NOT_GAMES: [&str; 10] = [
+const NOT_GAMES: [&str; 15] = [
     "robloxstudiobeta.exe",
     "leagueclientux.exe",
     "leagueclient.exe",
@@ -509,25 +568,38 @@ const NOT_GAMES: [&str; 10] = [
     "epicgameslauncher.exe",
     "wallpaper32.exe",
     "wallpaper64.exe",
+    "lutris",
+    "heroic",
+    "bottles",
+    "prismlauncher",
+    "quant",
 ];
 fn game_path(path: &str, names: &std::collections::HashSet<String>) -> bool {
-    let file = path.rsplit('\\').next().unwrap_or(path);
-    !NOT_GAMES.contains(&file)
-        && (names.contains(file)
+    let norm = path.replace('\\', "/");
+    let file_raw = norm.rsplit('/').next().unwrap_or(&norm);
+    let file = file_raw.to_lowercase();
+    let norm_lower = norm.to_lowercase();
+    !NOT_GAMES.contains(&file.as_str())
+        && (names.contains(&file)
+            || names.contains(file_raw)
             || file == "robloxplayerbeta.exe"
             || [
-                "\\steamapps\\common\\",
-                "\\riot games\\",
-                "\\epic games\\",
-                "\\xboxgames\\",
-                "\\gog galaxy\\games\\",
+                "/steamapps/common/",
+                "/riot games/",
+                "/epic games/",
+                "/xboxgames/",
+                "/gog galaxy/games/",
+                "/lutris/",
+                "/heroic/",
+                "/.var/app/",
             ]
             .iter()
-            .any(|dir| path.contains(dir)))
+            .any(|dir| norm_lower.contains(dir)))
 }
 pub(super) fn image(pid: u32) -> Option<String> {
     image_path(pid).map(|p| p.to_lowercase())
 }
+#[cfg(windows)]
 fn image_path(pid: u32) -> Option<String> {
     use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
     unsafe {
@@ -542,8 +614,15 @@ fn image_path(pid: u32) -> Option<String> {
         (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
+#[cfg(not(windows))]
+fn image_path(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
 /// "Game " for the app in front, ready to go into a file name. Empty for the
 /// desktop and for QUANT itself.
+#[cfg(windows)]
 fn front_app() -> String {
     let pid = owner(unsafe { GetForegroundWindow() } as usize);
     if pid == 0 || pid == std::process::id() {
@@ -551,8 +630,21 @@ fn front_app() -> String {
     }
     image_path(pid).map_or(String::new(), |p| app_label(&p))
 }
+#[cfg(not(windows))]
+fn front_app() -> String {
+    let Some(win) = hypr_active() else { return String::new() };
+    let class = win["class"]
+        .as_str()
+        .or_else(|| win["initialClass"].as_str())
+        .unwrap_or_default();
+    if class.is_empty() || class.eq_ignore_ascii_case("quant") {
+        return String::new();
+    }
+    app_label(class)
+}
 fn app_label(path: &str) -> String {
-    let file = path.rsplit('\\').next().unwrap_or(path);
+    let norm = path.replace('\\', "/");
+    let file = norm.rsplit('/').next().unwrap_or(&norm);
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     if stem.eq_ignore_ascii_case("explorer") {
         return String::new();
@@ -595,6 +687,7 @@ impl Games {
         }
     }
     /// The window in front belongs to a game.
+    #[cfg(windows)]
     fn front(&mut self) -> bool {
         self.load();
         let pid = owner(unsafe { GetForegroundWindow() } as usize);
@@ -605,6 +698,17 @@ impl Games {
                 .entry(pid)
                 .or_insert_with(|| image(pid).is_some_and(|p| game_path(&p, names)))
     }
+    #[cfg(not(windows))]
+    fn front(&mut self) -> bool {
+        self.load();
+        let Some(win) = hypr_active() else { return false };
+        let class = win["class"]
+            .as_str()
+            .or_else(|| win["initialClass"].as_str())
+            .unwrap_or_default();
+        !class.is_empty() && game_path(class, &self.names)
+    }
+    #[cfg(windows)]
     fn running(&mut self) -> bool {
         self.load();
         unsafe extern "system" fn collect(
@@ -631,9 +735,29 @@ impl Games {
                 .or_insert_with(|| image(pid).is_some_and(|p| game_path(&p, names)))
         })
     }
+    #[cfg(not(windows))]
+    fn running(&mut self) -> bool {
+        self.load();
+        let Ok(out) = std::process::Command::new("hyprctl")
+            .args(["clients", "-j"])
+            .output()
+        else {
+            return false;
+        };
+        let Ok(list) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
+            return false;
+        };
+        list.iter().any(|c| {
+            let class = c["class"]
+                .as_str()
+                .or_else(|| c["initialClass"].as_str())
+                .unwrap_or_default();
+            !class.is_empty() && game_path(class, &self.names)
+        })
+    }
 }
 fn session(h: &Hub, app: &AppHandle) -> Result<()> {
-    let mut last_fg = std::ptr::null_mut();
+    let mut last_fg = 0isize;
     let mut last_check = None::<Instant>;
     let mut fullscreen = false;
     let mut calm = false;
@@ -665,7 +789,10 @@ fn session(h: &Hub, app: &AppHandle) -> Result<()> {
             last_game = None;
         }
         if gate || slow {
-            let fg = unsafe { GetForegroundWindow() };
+            #[cfg(windows)]
+            let fg = unsafe { GetForegroundWindow() } as isize;
+            #[cfg(not(windows))]
+            let fg = 0isize;
             if fg != last_fg || last_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
             {
                 fullscreen = foreground_fullscreen(window, monitor, app);
@@ -964,11 +1091,19 @@ fn vk(name: &str) -> Result<u16> {
         "NumpadDecimal" => 110,
         "NumpadDivide" => 111,
         "Semicolon" | ";" => {
-            let code =
-                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(b';' as u16) };
-            if (1..=255).contains(&code) {
-                code as u16
-            } else {
+            #[cfg(windows)]
+            {
+                let code = unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(b';' as u16)
+                };
+                if (1..=255).contains(&code) {
+                    code as u16
+                } else {
+                    186
+                }
+            }
+            #[cfg(not(windows))]
+            {
                 186
             }
         }
@@ -992,6 +1127,25 @@ fn vk(name: &str) -> Result<u16> {
                 .ok_or("invalidKey".into());
         }
     })
+}
+/// Older Linux profiles used Ctrl+Alt+F8/F9/F10, which the kernel treats as
+/// virtual terminal switches. Move those exact defaults to the Shift variants.
+#[cfg(not(windows))]
+pub fn migrate_linux_keys(keys: [String; KEYS]) -> [String; KEYS] {
+    let mut keys = keys;
+    for (i, (old, new)) in [
+        ("Ctrl+Alt+F9", "Ctrl+Alt+Shift+F9"),
+        ("Ctrl+Alt+F8", "Ctrl+Alt+Shift+F8"),
+        ("Ctrl+Alt+F10", "Ctrl+Alt+Shift+F10"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if keys[i].eq_ignore_ascii_case(old) {
+            keys[i] = new.into();
+        }
+    }
+    keys
 }
 pub fn binding(text: &str) -> Result<Binding> {
     parse_binding(text, true)
@@ -1036,7 +1190,18 @@ fn parse_binding(text: &str, function_shortcuts: bool) -> Result<Binding> {
     if button != 0 {
         return Ok(Binding::Mouse(mods, button, keys));
     }
+    #[cfg(not(windows))]
+    if mods & 3 == 3
+        && mods & 4 == 0
+        && keys.len() == 1
+        && (112..=123).contains(&keys[0])
+    {
+        // Ctrl+Alt+F1..F12 switch Linux virtual terminals in the kernel;
+        // QUANT must never register or forward them as shortcuts.
+        return Err("invalidKey".into());
+    }
     // Standard function shortcuts remain event driven. Plain typing keys must pass through to games.
+    #[cfg(windows)]
     if function_shortcuts
         && keys.len() == 1
         && (112..=135).contains(&keys[0])
@@ -1044,15 +1209,29 @@ fn parse_binding(text: &str, function_shortcuts: bool) -> Result<Binding> {
     {
         return Ok(Binding::Key(k));
     }
+    let _ = function_shortcuts;
     Ok(Binding::Chord(mods, keys))
 }
+#[cfg(windows)]
 fn down(k: u16) -> bool {
     unsafe { GetAsyncKeyState(k as i32) as u16 & 0x8000 != 0 }
 }
+#[cfg(not(windows))]
+fn down(k: u16) -> bool {
+    linux_input::down(k)
+}
+#[cfg(windows)]
 fn modifiers() -> u8 {
     down(VK_CONTROL) as u8
         | (down(VK_MENU) as u8) << 1
         | (down(VK_SHIFT) as u8) << 2
+        | ((down(91) || down(92)) as u8) << 3
+}
+#[cfg(not(windows))]
+fn modifiers() -> u8 {
+    down(0x11) as u8
+        | (down(0x12) as u8) << 1
+        | (down(0x10) as u8) << 2
         | ((down(91) || down(92)) as u8) << 3
 }
 type Chord = (u8, Vec<u16>, usize);
@@ -1066,9 +1245,14 @@ fn allows(action: usize, required: u8, actual: u8) -> bool {
     actual == required
         || (action == 2 && (actual & required) == required && (actual & !required & !5) == 0)
 }
+#[cfg(windows)]
 fn input_blocked(app: &AppHandle) -> bool {
     PAUSED.load(Ordering::Relaxed)
         || (TYPING.load(Ordering::Relaxed) && unsafe { GetForegroundWindow() as isize == app.hwnd })
+}
+#[cfg(not(windows))]
+fn input_blocked(_app: &AppHandle) -> bool {
+    PAUSED.load(Ordering::Relaxed) || TYPING.load(Ordering::Relaxed)
 }
 fn hit(
     chords: &[Chord],
@@ -1103,6 +1287,7 @@ fn hit(
 // A Windows message-only window wakes for keyboard events, including short
 // taps between game frames. No injection or input suppression.
 static RAW: OnceLock<bool> = OnceLock::new();
+#[cfg(windows)]
 fn watch_keys(app: AppHandle) -> bool {
     *RAW.get_or_init(|| {
         let (ready, rx) = mpsc::sync_channel(1);
@@ -1177,6 +1362,140 @@ fn watch_keys(app: AppHandle) -> bool {
     })
 }
 
+#[cfg(not(windows))]
+fn watch_keys(_app: AppHandle) -> bool {
+    false
+}
+/// Global keyboard and mouse state from Linux evdev. Reading /dev/input works
+/// for native Wayland and X11 windows without grabbing or suppressing input.
+#[cfg(not(windows))]
+mod linux_input {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+    static STARTED: OnceLock<()> = OnceLock::new();
+    pub fn down(k: u16) -> bool {
+        (k as usize) < DOWN.len() && DOWN[k as usize].load(Ordering::Relaxed)
+    }
+    fn set(vk: u16, on: bool) {
+        if (vk as usize) < DOWN.len() {
+            DOWN[vk as usize].store(on, Ordering::Relaxed);
+        }
+    }
+    fn vk_from_code(code: u16) -> Option<u16> {
+        Some(match code {
+            1 => 0x1b,                                             // Esc
+            2..=10 => 0x30 + (code - 1),                           // 1..9
+            11 => 0x30,                                            // 0
+            12 => 189, 13 => 187, 14 => 8, 15 => 9,
+            16..=25 => b'Q' as u16 + (code - 16),                  // QWERTYUIOP
+            26 => 219, 27 => 221, 28 => 13, 29 => 0x11,
+            30..=38 => b'A' as u16 + (code - 30),                  // ASDFGHJKL
+            39 => 186, 40 => 222, 41 => 192, 42 => 0x10, 43 => 220,
+            44..=50 => b'Z' as u16 + (code - 44),                  // ZXCVBNM
+            51 => 188, 52 => 190, 53 => 191, 54 => 0x10, 55 => 106,
+            56 => 0x12, 57 => 32, 58 => 20,
+            59..=68 => 112 + (code - 59),                          // F1..F10
+            69 => 144, 70 => 145,
+            71 => 103, 72 => 104, 73 => 105, 74 => 109, 75 => 106,
+            76 => 107, 77 => 101, 78 => 102, 79 => 99, 80 => 98,
+            81 => 97, 82 => 96, 83 => 110,
+            87 => 122, 88 => 123,
+            96 => 13, 97 => 0x11, 98 => 111, 99 => 44, 100 => 0x12,
+            102 => 36, 103 => 38, 104 => 33, 105 => 37, 106 => 39,
+            107 => 35, 108 => 40, 109 => 34, 110 => 45, 111 => 46,
+            113 => 173, 114 => 174, 115 => 175, 119 => 19,
+            125 => 91, 126 => 92, 127 => 93,
+            163 => 176, 164 => 179, 165 => 177,
+            183..=194 => 124 + (code - 183),                       // F13..F24
+            _ => return None,
+        })
+    }
+    fn mouse_button(code: u16) -> Option<u8> {
+        Some(match code {
+            272 => 2, // BTN_LEFT
+            273 => 3, // BTN_RIGHT
+            274 => 1, // BTN_MIDDLE
+            275 => 4,
+            276 => 5,
+            _ => return None,
+        })
+    }
+    pub fn ensure_started(app: &AppHandle) {
+        let _ = STARTED.get_or_init(|| {
+            let roots = [app.clone()];
+            let _ = roots;
+            let Ok(entries) = std::fs::read_dir("/dev/input") else {
+                return;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name();
+                if !name.to_string_lossy().starts_with("event") {
+                    continue;
+                }
+                let path = e.path();
+                let app = app.clone();
+                thread::spawn(move || {
+                    let Ok(mut file) = fs::File::open(&path) else { return };
+                    let mut raw = [0u8; 24 * 16];
+                    loop {
+                        use std::io::Read;
+                        let n = match file.read(&mut raw) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        for ev in raw[..n].chunks_exact(24) {
+                            let kind = u16::from_le_bytes([ev[16], ev[17]]);
+                            let code = u16::from_le_bytes([ev[18], ev[19]]);
+                            let value = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                            match kind {
+                                1 => {
+                                    if let Some(b) = mouse_button(code) {
+                                        if value == 1 {
+                                            mouse_press(&app, b);
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(vk) = vk_from_code(code) {
+                                        set(vk, value != 0);
+                                    }
+                                }
+                                2 if code == 8 && value != 0 => {
+                                    // REL_WHEEL: positive is up.
+                                    mouse_press(&app, if value > 0 { 6 } else { 7 });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    fn mouse_press(app: &AppHandle, button: u8) {
+        let mods = modifiers();
+        if PAUSED.load(Ordering::Relaxed) {
+            if (4..=5).contains(&button) {
+                let _ = app.emit("bind-side", (mods, button));
+            }
+            return;
+        }
+        let hit = MOUSE
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, b, keys, i)| {
+                *b == button && allows(*i, *m, mods) && keys.iter().all(|k| down(*k))
+            })
+            .max_by_key(|(m, _, keys, _)| keys.len() * 8 + m.count_ones() as usize)
+            .map(|t| t.3);
+        if let Some(i) = hit {
+            fire(app, i);
+        }
+    }
+}
+
 static LISTENER: OnceLock<thread::Thread> = OnceLock::new();
 fn watch_chords(app: AppHandle) {
     LISTENER.get_or_init(|| {
@@ -1228,6 +1547,7 @@ fn watch_chords(app: AppHandle) {
 static MOUSE: Mutex<Vec<(u8, u8, Vec<u16>, usize)>> = Mutex::new(Vec::new());
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_APP: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
 fn mouse_hook(app: &AppHandle) {
     if HOOK_APP.set(app.clone()).is_err() {
         return;
@@ -1247,8 +1567,14 @@ fn mouse_hook(app: &AppHandle) {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
     });
 }
+#[cfg(not(windows))]
+fn mouse_hook(app: &AppHandle) {
+    linux_input::ensure_started(app);
+}
 // Only consume side buttons during explicit rebinding in QUANT.
+#[cfg(windows)]
 thread_local! { static LAST_WHEEL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+#[cfg(windows)]
 unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 && w as u32 != WM_MOUSEMOVE {
@@ -1309,6 +1635,7 @@ unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         CallNextHookEx(std::ptr::null_mut(), code, w, l)
     }
 }
+#[cfg(windows)]
 fn register(_app: &AppHandle, texts: &[String]) -> Result<()> {
     let manager = super::Keys;
     let _ = manager.unregister_all();
@@ -1320,6 +1647,13 @@ fn register(_app: &AppHandle, texts: &[String]) -> Result<()> {
             return Err(format!("conflict:{text}"));
         }
     }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn register(_app: &AppHandle, _texts: &[String]) -> Result<()> {
+    // Linux shortcuts are matched by the evdev listener, including combinations
+    // that cannot be registered with the X11-only global-hotkey backend.
+    let _ = super::Keys.unregister_all();
     Ok(())
 }
 /// Release every shortcut while the user records a new one, so the old combination reaches the window.
@@ -1334,6 +1668,7 @@ pub fn keys_pause(app: AppHandle, pause: bool) -> Result<()> {
         register(&app, &keys)
     }
 }
+#[cfg(windows)]
 fn owner(handle: usize) -> u32 {
     let mut pid = 0;
     if handle != 0 {
@@ -1342,6 +1677,10 @@ fn owner(handle: usize) -> u32 {
         }
     }
     pid
+}
+#[cfg(not(windows))]
+fn owner(_handle: usize) -> u32 {
+    0
 }
 // Changes that cannot be applied to a live encoder start a new replay
 // segment. Never interrupt a manual recording or an in-progress clip.
@@ -1432,6 +1771,8 @@ pub fn capture_setup(app: AppHandle, cfg: Options) -> Result<()> {
         s.cfg.keys.clone()
     };
     PAUSED.store(false, Ordering::Relaxed);
+    #[cfg(not(windows))]
+    linux_input::ensure_started(&app);
     if let Err(e) = register(&app, &cfg.keys) {
         let _ = register(&app, &old_keys);
         return Err(e);
@@ -1473,6 +1814,46 @@ pub struct Sources {
     pub windows: Vec<(usize, String)>,
     pub monitors: Vec<String>,
 }
+#[cfg(not(windows))]
+pub fn capture_sources() -> Sources {
+    let monitors = super::monitors()
+        .iter()
+        .map(|r| format!("{} × {}", r.right - r.left, r.bottom - r.top))
+        .collect();
+    let mut windows: Vec<(usize, String)> = Vec::new();
+    if let Ok(out) = std::process::Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        && out.status.success()
+        && let Ok(list) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
+    {
+        for c in list {
+            let mapped = c["mapped"].as_bool().unwrap_or(true);
+            if !mapped {
+                continue;
+            }
+            let addr = c["address"]
+                .as_str()
+                .and_then(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
+            let title = c["title"].as_str().unwrap_or_default();
+            let class = c["class"].as_str().unwrap_or_default();
+            let label = if title.is_empty() { class } else { title };
+            if addr != 0 && !label.is_empty() && !label.eq_ignore_ascii_case("quant") {
+                windows.push((addr, label.to_owned()));
+            }
+        }
+    }
+    let audio = thread::spawn(super::sound::devices)
+        .join()
+        .unwrap_or_default();
+    Sources {
+        audio,
+        windows,
+        monitors,
+    }
+}
+#[cfg(windows)]
 pub fn capture_sources() -> Sources {
     let monitors = super::monitors()
         .iter()
@@ -1843,6 +2224,7 @@ mod tests {
         assert_eq!(cfg, serde_json::from_str(&saved).unwrap());
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "Requires Windows desktop composition and capture exclusion"]
     fn exclusion_restored_on_error() {
@@ -2063,7 +2445,14 @@ mod tests {
     }
     #[test]
     fn game_shortcuts() {
+        #[cfg(windows)]
         let keys = vec!["Ctrl+Alt+F9".into(), "Ctrl+F10".into(), "F10".into()];
+        #[cfg(not(windows))]
+        let keys = vec![
+            "Ctrl+Alt+Shift+F9".into(),
+            "Ctrl+F10".into(),
+            "F10".into(),
+        ];
         assert_eq!(
             configured_binding("F10", &keys).unwrap(),
             Binding::Chord(0, vec![121])
@@ -2072,10 +2461,16 @@ mod tests {
             configured_binding("Ctrl+F10", &keys).unwrap(),
             Binding::Chord(1, vec![121])
         );
+        #[cfg(windows)]
         assert!(matches!(
             configured_binding("Ctrl+Alt+F9", &keys).unwrap(),
             Binding::Key(_)
         ));
+        #[cfg(not(windows))]
+        assert_eq!(
+            configured_binding("Ctrl+Alt+Shift+F9", &keys).unwrap(),
+            Binding::Chord(7, vec![120])
+        );
 
         let mut held = [false; KEYS];
         let keys = vec![(0, vec![186], 2), (1, vec![186], 0)];
@@ -2098,8 +2493,20 @@ mod tests {
             binding("Alt+Shift+MouseMiddle").unwrap(),
             Binding::Mouse(6, 1, vec![])
         );
-        assert!(matches!(binding("Ctrl+Alt+F9").unwrap(), Binding::Key(_)));
-        assert!(matches!(binding("F7").unwrap(), Binding::Key(_)));
+        #[cfg(windows)]
+        {
+            assert!(matches!(binding("Ctrl+Alt+F9").unwrap(), Binding::Key(_)));
+            assert!(matches!(binding("F7").unwrap(), Binding::Key(_)));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(binding("Ctrl+Alt+F9").is_err());
+            assert_eq!(
+                binding("Ctrl+Alt+Shift+F9").unwrap(),
+                Binding::Chord(7, vec![120])
+            );
+            assert_eq!(binding("F7").unwrap(), Binding::Chord(0, vec![118]));
+        }
         assert!(matches!(
             binding("Ctrl+Shift+K").unwrap(),
             Binding::Chord(5, _)
@@ -2123,6 +2530,39 @@ mod tests {
             binding(key).unwrap();
         }
         assert!(binding("Ctrl+Mouse9").is_err());
+    }
+    #[test]
+    fn linux_defaults_avoid_vt_switch_shortcuts() {
+        let cfg = Options::default();
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cfg.keys[0], "Ctrl+Alt+Shift+F9");
+            assert_eq!(cfg.keys[1], "Ctrl+Alt+Shift+F8");
+            assert_eq!(cfg.keys[2], "Ctrl+Alt+Shift+F10");
+            // Ctrl+Alt+F10 is a virtual terminal switch in the kernel.
+            assert!(binding("Ctrl+Alt+F10").is_err());
+            assert!(matches!(binding("Ctrl+Alt+Shift+F10").unwrap(), Binding::Chord(7, _)));
+            let old = [
+                "Ctrl+Alt+F9".into(),
+                "Ctrl+Alt+F8".into(),
+                "Ctrl+Alt+F10".into(),
+                String::new(),
+                String::new(),
+            ];
+            assert_eq!(
+                migrate_linux_keys(old),
+                [
+                    "Ctrl+Alt+Shift+F9".into(),
+                    "Ctrl+Alt+Shift+F8".into(),
+                    "Ctrl+Alt+Shift+F10".into(),
+                    String::new(),
+                    String::new(),
+                ]
+            );
+        }
+        for key in cfg.keys.iter().filter(|k| !k.is_empty()) {
+            binding(key).unwrap();
+        }
     }
     #[test]
     fn validate_options() {

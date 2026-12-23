@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicU8, Ordering::Relaxed},
     },
 };
+#[cfg(windows)]
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn PlaySoundW(sound: *const u8, module: usize, flags: u32) -> i32;
@@ -65,8 +66,38 @@ pub fn play(cue: Cue) {
     let step = volume.div_ceil(10);
     let bank = BANKS[step as usize - 1].get_or_init(|| NOTES.map(|n| synth(n, step * 10)));
     // SND_MEMORY | SND_ASYNC | SND_NODEFAULT. No file access or system volume changes.
+    #[cfg(windows)]
     unsafe {
         PlaySoundW(bank[cue as usize].as_ptr(), 0, 0x0007);
+    }
+    #[cfg(not(windows))]
+    {
+        // Play the short in-memory WAV through PipeWire/PulseAudio.
+        let bytes = &bank[cue as usize];
+        let name = match cue {
+            Cue::Start => "start",
+            Cue::Stop => "stop",
+            Cue::Saved => "saved",
+        };
+        let path = std::env::temp_dir().join(format!("quant-cue-{name}.wav"));
+        if std::fs::write(&path, bytes).is_ok() {
+            for player in ["pw-play", "paplay", "aplay"] {
+                let mut cmd = std::process::Command::new(player);
+                if player == "aplay" {
+                    cmd.arg("-q");
+                }
+                if cmd
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
     }
 }
 #[cfg(test)]

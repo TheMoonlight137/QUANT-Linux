@@ -269,17 +269,21 @@ mod tests {
     }
     #[test]
     fn bundled_tools_are_preferred() {
-        for name in [
-            "ffmpeg.exe",
-            "ffprobe.exe",
-            "node.exe",
-            "yt-dlp.exe",
-            "onnxruntime.dll",
-        ] {
+        for name in ["ffmpeg.exe", "ffprobe.exe", "node.exe", "yt-dlp.exe"] {
             let p = crate::engine::tool(name);
             assert!(p.is_absolute() && p.is_file(), "{}", p.display());
         }
-        assert_eq!(crate::engine::tool("missing.exe"), Path::new("missing.exe"));
+        #[cfg(windows)]
+        {
+            let p = crate::engine::tool("onnxruntime.dll");
+            assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+            assert_eq!(crate::engine::tool("missing.exe"), Path::new("missing.exe"));
+        }
+        #[cfg(not(windows))]
+        {
+            // Names are mapped to native executables on Linux.
+            assert_eq!(crate::engine::tool("missing.exe"), Path::new("missing"));
+        }
     }
     fn clip(path: &Path, secs: u32) {
         assert!(

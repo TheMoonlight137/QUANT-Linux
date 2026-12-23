@@ -2,14 +2,11 @@ use super::AppHandle;
 use quant::engine::Result;
 use serde::{Deserialize, Serialize};
 use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
     sync::atomic::{AtomicBool, Ordering::SeqCst},
     thread,
     time::{Duration, Instant},
-};
-use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
-use windows_sys::Win32::{
-    Foundation::POINT,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 #[derive(Default)]
@@ -68,11 +65,217 @@ impl Plan {
         self.cycles as u64 * self.points.len().max(1) as u64
     }
 }
+
+// Linux input codes (linux/input-event-codes.h).
+const KEY_ESC: u32 = 1;
+const KEY_F6: u32 = 64;
+const KEY_F7: u32 = 65;
+
+mod evdev {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    unsafe extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+    fn refresh() -> Vec<c_int> {
+        let mut fds = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/dev/input") {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                if !name.to_string_lossy().starts_with("event") {
+                    continue;
+                }
+                let path = std::ffi::CString::new(e.path().to_string_lossy().as_bytes()).ok();
+                if let Some(path) = path {
+                    let fd = unsafe { open(path.as_ptr(), 0) };
+                    if fd >= 0 {
+                        fds.push(fd);
+                    }
+                }
+            }
+        }
+        fds
+    }
+    /// Current global key state; works on Wayland without a focused window.
+    pub fn query(bit: u32) -> Option<bool> {
+        static FDS: std::sync::OnceLock<std::sync::Mutex<Vec<c_int>>> = std::sync::OnceLock::new();
+        let mut fds = FDS.get_or_init(|| std::sync::Mutex::new(refresh())).lock().unwrap();
+        if fds.is_empty() {
+            *fds = refresh();
+        }
+        if fds.is_empty() {
+            return None;
+        }
+        let mut state = [0u8; 128];
+        // EVIOCGKEY(len) = _IOC(_IOC_READ, 'E', 0x18, len)
+        let request: c_ulong = (2u64 << 30) | ((state.len() as u64) << 16) | ((b'E' as u64) << 8) | 0x18;
+        let mut any = false;
+        let mut down = false;
+        for &fd in fds.iter() {
+            state.fill(0);
+            if unsafe { ioctl(fd, request, state.as_mut_ptr() as *mut c_void) } >= 0 {
+                any = true;
+                let idx = (bit / 8) as usize;
+                if idx < state.len() && state[idx] & (1 << (bit % 8)) != 0 {
+                    down = true;
+                }
+            }
+        }
+        any.then_some(down)
+    }
+    #[allow(dead_code)]
+    fn close_all(fds: &[c_int]) {
+        for &fd in fds {
+            unsafe { close(fd) };
+        }
+    }
+}
+
+fn vk_key(vk: u16) -> Option<u32> {
+    match vk {
+        0x1b => Some(KEY_ESC),
+        0x75 => Some(KEY_F6),
+        0x76 => Some(KEY_F7),
+        _ => None,
+    }
+}
 fn held(key: u16) -> bool {
-    unsafe { GetAsyncKeyState(key as i32) < 0 }
+    vk_key(key).and_then(evdev::query).unwrap_or(false)
+}
+pub(crate) fn key_down(vk: u16) -> bool {
+    held(vk)
+}
+fn hypr_socket() -> Option<UnixStream> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    UnixStream::connect(format!("{runtime}/hypr/{sig}/.socket.sock")).ok()
+}
+fn hypr_command(cmd: &str) -> Option<String> {
+    let mut s = hypr_socket()?;
+    s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    s.write_all(cmd.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+fn cursor() -> Result<super::POINT> {
+    if let Some(out) = hypr_command("cursorpos")
+        && let Some((x, y)) = out.trim().split_once(',')
+        && let (Ok(x), Ok(y)) = (x.trim().parse::<i32>(), y.trim().parse::<i32>())
+    {
+        return Ok(super::POINT { x, y });
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && let Ok(out) = std::process::Command::new("xdotool").args(["getmouselocation", "--shell"]).output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let val = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.trim().parse::<i32>().ok())
+        };
+        if let (Some(x), Some(y)) = (val("X="), val("Y=")) {
+            return Ok(super::POINT { x, y });
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hyprctl").arg("cursorpos").output()
+        && out.status.success()
+        && let Some((x, y)) = String::from_utf8_lossy(&out.stdout).trim().split_once(',')
+        && let (Ok(x), Ok(y)) = (x.trim().parse::<i32>(), y.trim().parse::<i32>())
+    {
+        return Ok(super::POINT { x, y });
+    }
+    Err("cursor".into())
+}
+fn on_screen(p: super::POINT) -> bool {
+    super::monitors().iter().any(|r| {
+        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    })
+}
+fn move_cursor(target: super::POINT) -> Result<()> {
+    // Hyprland's IPC cursor movement is exact and works for native Wayland windows.
+    if hypr_socket().is_some() {
+        let expr = format!("dispatch hl.dsp.cursor.move({{x={},y={}}})", target.x, target.y);
+        let ok = hypr_command(&expr).is_some()
+            || std::process::Command::new("hyprctl")
+                .args(["dispatch", &format!("hl.dsp.cursor.move({{x={},y={}}})", target.x, target.y)])
+                .status()
+                .is_ok_and(|s| s.success());
+        if ok {
+            // Let the compositor finish moving before pressing.
+            let start = Instant::now();
+            loop {
+                if let Ok(now) = cursor()
+                    && (now.x - target.x).abs() <= 2
+                    && (now.y - target.y).abs() <= 2
+                {
+                    return Ok(());
+                }
+                if start.elapsed() >= Duration::from_millis(400) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+        }
+    }
+    // Generic fallback: X11 absolute move, then calibrated uinput absolute move.
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::process::Command::new("xdotool")
+            .args(["mousemove", &target.x.to_string(), &target.y.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    // ydotoold maps its absolute range (0..1920) across the union desktop width.
+    let total_w = super::monitors()
+        .iter()
+        .map(|r| r.right)
+        .max()
+        .unwrap_or(1920)
+        .max(1) as f64;
+    let origin_x = super::monitors().iter().map(|r| r.left).min().unwrap_or(0);
+    let origin_y = super::monitors().iter().map(|r| r.top).min().unwrap_or(0);
+    let k = 1920.0 / total_w;
+    let ux = ((target.x - origin_x) as f64 * k).round() as i64;
+    let uy = ((target.y - origin_y) as f64 * k).round() as i64;
+    if std::process::Command::new("ydotool")
+        .args(["mousemove", "--absolute", "-x", &ux.to_string(), "-y", &uy.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    Err("cursor".into())
+}
+fn send_click(button: &str) -> Result<()> {
+    let code = match button {
+        "right" => "0xC1",
+        "middle" => "0xC2",
+        _ => "0xC0",
+    };
+    let ok = std::process::Command::new("ydotool")
+        .args(["click", code])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let xbtn = match button {
+            "right" => "3",
+            "middle" => "2",
+            _ => "1",
+        };
+        return std::process::Command::new("xdotool")
+            .args(["click", xbtn])
+            .status()
+            .map_err(|_| "blocked".to_string())
+            .and_then(|s| if s.success() { Ok(()) } else { Err("blocked".into()) });
+    }
+    if ok { Ok(()) } else { Err("blocked".into()) }
 }
 fn stopped() -> bool {
-    CANCEL.load(SeqCst) || held(VK_ESCAPE) || held(VK_F6)
+    CANCEL.load(SeqCst) || held(0x1b) || held(0x75)
 }
 fn pause(ms: u32) -> bool {
     let end = Instant::now() + Duration::from_millis(ms as u64);
@@ -85,60 +288,25 @@ fn pause(ms: u32) -> bool {
     }
     false
 }
-fn cursor() -> Result<POINT> {
-    let mut p = POINT::default();
-    if unsafe { GetCursorPos(&mut p) } == 0 {
-        return Err("cursor".into());
-    }
-    Ok(p)
-}
 fn click(point: Option<Point>, button: &str) -> Result<()> {
     let target = match point {
-        Some(p) => POINT { x: p.x, y: p.y },
+        Some(p) => super::POINT { x: p.x, y: p.y },
         None => cursor()?,
     };
-    unsafe {
-        if MonitorFromPoint(target, MONITOR_DEFAULTTONULL).is_null() {
-            return Err("screen".into());
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetAncestor(WindowFromPoint(target), GA_ROOT), &mut pid);
-        if pid == std::process::id() {
-            return Err("self".into());
-        }
-        if point.is_some() && SetCursorPos(target.x, target.y) == 0 {
-            return Err("cursor".into());
-        }
-        let now = cursor()?;
-        if now.x != target.x || now.y != target.y {
-            return Err("screen".into());
-        }
-        if stopped() {
-            return Ok(());
-        }
-        let (a, b) = match button {
-            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        };
-        let pair = [a, b].map(|flags| INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        });
-        let sent = SendInput(2, pair.as_ptr(), size_of::<INPUT>() as i32);
-        if sent == 1 {
-            SendInput(1, &pair[1], size_of::<INPUT>() as i32);
-        }
-        if sent != 2 {
-            return Err("blocked".into());
-        }
+    if !on_screen(target) {
+        return Err("screen".into());
     }
-    Ok(())
+    if point.is_some() {
+        move_cursor(target)?;
+    }
+    let now = cursor()?;
+    if (now.x - target.x).abs() > 2 || (now.y - target.y).abs() > 2 {
+        return Err("screen".into());
+    }
+    if stopped() {
+        return Ok(());
+    }
+    send_click(button)
 }
 fn run(app: &AppHandle, p: &Plan) -> Result<()> {
     for n in (1..=p.countdown).rev() {
@@ -167,10 +335,10 @@ fn run(app: &AppHandle, p: &Plan) -> Result<()> {
 fn collect(app: &AppHandle, max: usize, en: bool) -> Result<()> {
     let mut hud = super::point_hud::Hud::new();
     let mut flash = None::<Instant>;
-    let mut before = held(VK_F7);
+    let mut before = held(0x76);
     let mut left = max;
     while !stopped() && left > 0 {
-        let key = held(VK_F7);
+        let key = held(0x76);
         let p = cursor()?;
         if key && !before {
             app.emit("click-point", (p.x, p.y)).map_err(|_| "cursor")?;
@@ -224,16 +392,8 @@ mod tests {
         assert!(p.validate().is_ok());
         assert_eq!(p.step(0).1, 150);
         p.points = vec![
-            Point {
-                x: -500,
-                y: 9,
-                delay: 125,
-            },
-            Point {
-                x: 300,
-                y: 4,
-                delay: 600,
-            },
+            Point { x: -500, y: 9, delay: 125 },
+            Point { x: 300, y: 4, delay: 600 },
         ];
         assert_eq!(
             (0..p.total())

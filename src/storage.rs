@@ -1,9 +1,22 @@
 use super::*;
 use layout::{FIELD, green, LINE, MUTED, RED, TEXT, tr};
-use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::AtomicUsize;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::*;
 
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
 fn human(n: u64) -> String {
     let mut x = n as f64;
     let mut u = 0;
@@ -129,9 +142,18 @@ impl Tree {
         progress: &AtomicUsize,
         status: &Mutex<Progress>,
     ) -> Result<Self> {
-        if !root.is_dir()
-            || fs::symlink_metadata(&root).map_err(err)?.file_attributes() & 0x400 != 0
-        {
+        let root_link = {
+            let m = fs::symlink_metadata(&root).map_err(err)?;
+            #[cfg(windows)]
+            {
+                m.file_attributes() & 0x400 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                m.file_type().is_symlink()
+            }
+        };
+        if !root.is_dir() || root_link {
             return Err("root".into());
         }
         let mut tree = Self::new(root);
@@ -158,12 +180,21 @@ impl Tree {
                     tree.denied(&path);
                     continue;
                 };
+                let Ok(ft) = e.file_type() else {
+                    tree.denied(&e.path());
+                    continue;
+                };
+                #[cfg(not(windows))]
+                if ft.is_symlink() {
+                    tree.links += 1;
+                    continue;
+                }
                 let Ok(meta) = e.metadata() else {
                     tree.denied(&e.path());
                     continue;
                 };
                 // Never follow junctions into another volume or back into a parent.
-                if meta.file_attributes() & 0x400 != 0 {
+                if is_link(&meta) {
                     tree.links += 1;
                     continue;
                 }
@@ -266,9 +297,11 @@ struct Program {
     command: String,
     msi: Option<String>,
 }
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+#[cfg(windows)]
 fn value(key: HKEY, field: &str) -> String {
     let mut buf = [0u16; 4096];
     let mut len = 8192u32;
@@ -290,6 +323,7 @@ fn value(key: HKEY, field: &str) -> String {
         .trim()
         .to_owned()
 }
+#[cfg(windows)]
 fn number(key: HKEY, field: &str) -> u32 {
     let mut v = 0u32;
     let mut len = 4;
@@ -310,6 +344,7 @@ fn number(key: HKEY, field: &str) -> u32 {
         0
     }
 }
+#[cfg(windows)]
 fn absolute(s: &str) -> Option<PathBuf> {
     let p = PathBuf::from(s.trim_matches('"'));
     let bytes = s.trim_matches('"').as_bytes();
@@ -321,6 +356,7 @@ fn absolute(s: &str) -> Option<PathBuf> {
             .any(|c| matches!(c, std::path::Component::ParentDir)))
     .then_some(p)
 }
+#[cfg(windows)]
 fn installed() -> Vec<Program> {
     let mut programs = vec![];
     let branch = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
@@ -412,25 +448,42 @@ fn installed() -> Vec<Program> {
     programs.sort_by_cached_key(|a| a.name.to_lowercase());
     programs
 }
+#[cfg(not(windows))]
+fn installed() -> Vec<Program> {
+    // Linux desktop entries are applications, not uninstall entries; the
+    // uninstaller lists registered packages would be distribution specific.
+    Vec::new()
+}
+#[cfg(not(windows))]
+fn absolute(_s: &str) -> Option<PathBuf> {
+    None
+}
 fn settings() -> Result<()> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let status = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            wide("open").as_ptr(),
-            wide("ms-settings:appsfeatures").as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        )
-    };
-    if status as isize > 32 {
-        Ok(())
-    } else {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let status = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("open").as_ptr(),
+                wide("ms-settings:appsfeatures").as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if status as isize > 32 {
+            return Ok(());
+        }
+        Err("Windows".into())
+    }
+    #[cfg(not(windows))]
+    {
         Err("Windows".into())
     }
 }
 impl Program {
+    #[cfg(windows)]
     fn uninstaller(&self) -> Option<PathBuf> {
         let file = absolute(&self.command)?;
         let name = file.file_name()?.to_str()?.to_ascii_lowercase();
@@ -441,7 +494,12 @@ impl Program {
         (dir.components().count() >= 3 && file.parent() == Some(dir.as_path()) && direct(&file))
             .then_some(file)
     }
+    #[cfg(not(windows))]
+    fn uninstaller(&self) -> Option<PathBuf> {
+        None
+    }
     fn start(&self) -> Result<()> {
+        #[cfg(windows)]
         if let Some(code) = &self.msi {
             let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?)
                 .join("System32/msiexec.exe");
@@ -468,19 +526,39 @@ impl Program {
         } else {
             settings()?
         }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.msi;
+            settings()?
+        }
         Ok(())
     }
 }
 fn direct(p: &Path) -> bool {
-    p.ancestors()
-        .all(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_attributes() & 0x400 == 0))
+    p.ancestors().all(|a| {
+        fs::symlink_metadata(a).is_ok_and(|m| {
+            #[cfg(windows)]
+            {
+                m.file_attributes() & 0x400 == 0
+            }
+            #[cfg(not(windows))]
+            {
+                !m.file_type().is_symlink()
+            }
+        })
+    })
 }
 fn recycle_stamp(path: &Path) -> Option<u64> {
     if !path.is_absolute() || path.parent().is_none() || !direct(path) {
         return None;
     }
     let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
     if meta.file_attributes() & 0x4 != 0 {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if meta.file_type().is_symlink() {
         return None;
     }
     let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
@@ -522,7 +600,15 @@ fn recycle_stamp(path: &Path) -> Option<u64> {
     {
         return None;
     }
-    Some(meta.creation_time())
+    #[cfg(windows)]
+    {
+        Some(meta.creation_time())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime() as u64).saturating_mul(1000) + meta.ctime_nsec() as u64 / 1_000_000)
+    }
 }
 fn matching(apps: &[Program], path: &Path) -> Option<usize> {
     let mut best = None;
@@ -1068,9 +1154,6 @@ impl Panel {
         });
     }
     fn choose_root(&mut self, ui: &mut Ui, en: bool) {
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-        };
         let t = |a, b| tr(en, a, b);
         if self.tree.is_some() && button(ui, t("Zpět na mapu", "Return to scan"), true) {
             self.choose = false;
@@ -1082,24 +1165,86 @@ impl Panel {
             }
             return;
         }
-        let drives = unsafe { GetLogicalDrives() };
-        for i in 0..26 {
-            if drives & (1 << i) == 0 {
-                continue;
+        #[cfg(windows)]
+        let drives: Vec<(String, u64, u64)> = {
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+            };
+            let mask = unsafe { GetLogicalDrives() };
+            let mut out = Vec::new();
+            for i in 0..26 {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let path = format!("{}:\\", (b'A' + i) as char);
+                let raw = wide(&path);
+                if !matches!(unsafe { GetDriveTypeW(raw.as_ptr()) }, 2 | 3) {
+                    continue;
+                }
+                let (mut total, mut free) = (0u64, 0u64);
+                if unsafe {
+                    GetDiskFreeSpaceExW(raw.as_ptr(), std::ptr::null_mut(), &mut total, &mut free)
+                } == 0
+                    || total == 0
+                {
+                    continue;
+                }
+                out.push((path, total, free));
             }
-            let path = format!("{}:\\", (b'A' + i) as char);
-            let raw = wide(&path);
-            if !matches!(unsafe { GetDriveTypeW(raw.as_ptr()) }, 2 | 3) {
-                continue;
-            }
-            let (mut total, mut free) = (0u64, 0u64);
-            if unsafe {
-                GetDiskFreeSpaceExW(raw.as_ptr(), std::ptr::null_mut(), &mut total, &mut free)
-            } == 0
-                || total == 0
+            out
+        };
+        #[cfg(not(windows))]
+        let drives: Vec<(String, u64, u64)> = {
+            let mut out = Vec::new();
+            if let Ok(text) = std::process::Command::new("df")
+                .args(["-B1", "-P"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             {
-                continue;
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() < 6 {
+                        continue;
+                    }
+                    let source = cols[0];
+                    let target = cols[5];
+                    let kind = std::process::Command::new("findmnt")
+                        .args(["-n", "-o", "FSTYPE", "--target", target])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .unwrap_or_default();
+                    let virtual_fs = matches!(
+                        kind.as_str(),
+                        "tmpfs" | "devtmpfs" | "overlay" | "squashfs" | "proc" | "sysfs" | "efivarfs" | "ramfs"
+                    ) || source.starts_with("tmpfs")
+                        || source.starts_with("efivarfs")
+                        || source.starts_with("snapfuse");
+                    if virtual_fs {
+                        continue;
+                    }
+                    if !(source.starts_with("/dev/") || target == "/" || target.starts_with("/home"))
+                    {
+                        continue;
+                    }
+                    if out.iter().any(|(p, _, _)| p == target) {
+                        continue;
+                    }
+                    let (Ok(total), Ok(free)) = (
+                        cols[1].parse::<u64>(),
+                        cols[3].parse::<u64>(),
+                    ) else {
+                        continue;
+                    };
+                    if total == 0 {
+                        continue;
+                    }
+                    out.push((target.to_owned(), total, free));
+                }
             }
+            out
+        };
+        for (path, total, free) in drives {
             let used = total.saturating_sub(free);
             let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), 53.), Sense::click());
             let p = ui.painter();
@@ -1956,6 +2101,7 @@ fn layout_ratios() {
         assert!((size - expected).abs() < 0.05, "area {size} vs {expected}");
     }
 }
+#[cfg(windows)]
 #[test]
 fn ambiguous_folders() {
     let a = Program {
@@ -2090,5 +2236,8 @@ fn recycle_updates_map_without_touching_disk() {
     assert_eq!(t.nodes[0].size, 23);
     assert_eq!(t.children(0).len(), 1);
     assert_eq!(t.removed, 2);
+    #[cfg(windows)]
     assert!(recycle_stamp(Path::new(&std::env::var_os("SystemRoot").unwrap())).is_none());
+    #[cfg(not(windows))]
+    assert!(recycle_stamp(Path::new(&std::env::var_os("HOME").unwrap())).is_some());
 }

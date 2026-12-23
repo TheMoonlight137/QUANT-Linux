@@ -4,7 +4,7 @@ use image::{
     imageops::{self, FilterType},
 };
 use ort::{session::Session, value::Tensor};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn read(path: &Path) -> Result<DynamicImage> {
     use image::ImageDecoder;
@@ -25,11 +25,28 @@ pub fn read(path: &Path) -> Result<DynamicImage> {
 }
 
 pub(crate) fn session(model: &Path) -> Result<Session> {
+    #[cfg(windows)]
     let mut dll = crate::engine::tool("onnxruntime.dll");
+    #[cfg(windows)]
     if !dll.is_absolute() {
         dll = Path::new(&std::env::var_os("SystemRoot").ok_or("Chybí složka Windows.")?)
             .join("System32/onnxruntime.dll");
     }
+    #[cfg(not(windows))]
+    let dll = {
+        let bundled = crate::engine::tools().join("libonnxruntime.so");
+        if bundled.is_file() {
+            bundled
+        } else if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from) {
+            p
+        } else if Path::new("/usr/lib/libonnxruntime.so").is_file() {
+            PathBuf::from("/usr/lib/libonnxruntime.so")
+        } else if Path::new("/usr/local/lib/libonnxruntime.so").is_file() {
+            PathBuf::from("/usr/local/lib/libonnxruntime.so")
+        } else {
+            PathBuf::from("libonnxruntime.so")
+        }
+    };
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment>> =
         std::sync::OnceLock::new();
     let env = ENV

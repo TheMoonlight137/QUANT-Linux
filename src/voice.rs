@@ -6,7 +6,6 @@ use std::{
     io::{Read, Write},
     thread,
 };
-use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct Effect {
@@ -95,21 +94,6 @@ fn convert(port: u16, frame: &[f32], seq: u64) -> Res<Vec<f32>> {
         .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.)
         .collect())
 }
-struct Com;
-impl Com {
-    fn open() -> Res<Self> {
-        wasapi::initialize_mta().ok()?;
-        Ok(Self)
-    }
-}
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe { wasapi::deinitialize() }
-    }
-}
-fn format() -> WaveFormat {
-    WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None)
-}
 fn capture(
     mic: String,
     tx: mpsc::SyncSender<Vec<f32>>,
@@ -118,123 +102,101 @@ fn capture(
     tone: f32,
     port: u16,
 ) -> Res<()> {
-    let _com = Com::open()?;
-    let device = DeviceEnumerator::new()?.get_device(&mic)?;
-    if device.get_direction() != Direction::Capture {
+    if mic.is_empty() {
         return Err("Select a microphone".into());
     }
-    let mut input = device.get_iaudioclient()?;
-    input.initialize_client(
-        &format(),
-        Direction::Capture,
-        StreamMode::EventsShared {
-            autoconvert: true,
-            buffer_duration_hns: 0,
-        },
-        None,
-    )?;
-    let event = input.set_get_eventhandle()?;
-    let reader = input.get_audiocaptureclient()?;
-    let mut queue = VecDeque::new();
     let block = if port == 0 { 480 } else { 6144 };
     let mut effect = Effect::new(pitch, tone);
-    let mut seq = 0;
-    input.start_stream()?;
-    while live.load(SeqCst) {
-        let _ = event.wait_for_event(40);
-        while reader.get_next_packet_size()?.unwrap_or(0) > 0 {
-            let n = queue.len();
-            reader.read_from_device_to_deque(&mut queue)?;
-            if n == queue.len() {
-                break;
-            }
+    let mut seq = 0u64;
+    let mut pending: VecDeque<f32> = VecDeque::new();
+    let mut failure: Option<String> = None;
+    let mut sent_error = false;
+    let result = sound::microphone(&mic, live, |queue| {
+        if failure.is_some() {
+            queue.clear();
+            return;
         }
-        let over = queue.len().saturating_sub((block + 1920) * 8);
-        queue.drain(..over);
-        while live.load(SeqCst) && queue.len() >= block * 8 {
-            let mut chunk = queue.make_contiguous()[..block * 8]
-                .chunks_exact(8)
-                .map(|v| {
-                    let a = f32::from_le_bytes(v[..4].try_into().unwrap());
-                    let b = f32::from_le_bytes(v[4..].try_into().unwrap());
-                    (a + b) * 0.5
-                })
-                .collect::<Vec<_>>();
-            queue.drain(..block * 8);
+        // The callback queue holds interleaved stereo samples.
+        pending.extend(queue.drain(..));
+        while pending.len() >= block * 2 {
+            let mut chunk = Vec::with_capacity(block);
+            for pair in pending.drain(..block * 2).collect::<Vec<_>>().chunks_exact(2) {
+                chunk.push((pair[0] + pair[1]) * 0.5);
+            }
             if port == 0 {
-                effect.process(&mut chunk)
+                effect.process(&mut chunk);
             } else {
                 seq += 1;
-                chunk = convert(port, &chunk, seq)?
+                match convert(port, &chunk, seq) {
+                    Ok(out) => chunk = out,
+                    Err(e) => {
+                        failure = Some(e.to_string());
+                        pending.clear();
+                        return;
+                    }
+                }
             }
-            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(chunk) {
-                return Ok(());
+            if !sent_error
+                && let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(chunk)
+            {
+                sent_error = true;
             }
         }
+    });
+    if let Some(e) = failure {
+        return Err(e.into());
     }
-    input.stop_stream()?;
-    Ok(())
+    result
 }
 fn render(
     output: String,
     rx: mpsc::Receiver<Vec<f32>>,
     live: &AtomicBool,
     volume: f32,
-    phone: bool,
+    _phone: bool,
 ) -> Res<()> {
-    let _com = Com::open()?;
-    let device = DeviceEnumerator::new()?.get_device(&output)?;
-    if device.get_direction() != Direction::Render {
-        return Err("Select an output".into());
-    }
-    let mut player = device.get_iaudioclient()?;
-    player.initialize_client(
-        &format(),
-        Direction::Render,
-        StreamMode::PollingShared {
-            autoconvert: true,
-            buffer_duration_hns: 400000,
-        },
-        None,
-    )?;
-    let writer = player.get_audiorenderclient()?;
-    let mut started = false;
+    let target = if output.is_empty() {
+        "@DEFAULT_SINK@".to_owned()
+    } else {
+        output
+    };
+    let mut child = std::process::Command::new("pw-cat")
+        .args([
+            "--playback",
+            "--raw",
+            "--format",
+            "f32",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+            "--target",
+        ])
+        .arg(&target)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("pw-cat stdin")?;
     while live.load(SeqCst) {
-        let mut data = match rx.recv_timeout(Duration::from_millis(60)) {
+        let data = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(data) => data,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(_) => continue,
         };
-        // A short initial cushion keeps small Wi-Fi scheduling gaps out of WASAPI.
-        if phone && (!started || player.get_current_padding()? == 0) && data.len() < 1920 {
-            if let Ok(next) = rx.recv_timeout(Duration::from_millis(28)) {
-                data.extend(next)
-            }
-        }
         let mut bytes = Vec::with_capacity(data.len() * 8);
-        for x in data.drain(..) {
+        for x in data {
             let v = (x * volume).clamp(-1., 1.).to_le_bytes();
             bytes.extend(v);
             bytes.extend(v);
         }
-        let mut buf = bytes.as_slice();
-        while !buf.is_empty() && live.load(SeqCst) {
-            let n = (player.get_available_space_in_frames()? as usize * 8).min(buf.len());
-            if n == 0 {
-                thread::sleep(Duration::from_millis(3));
-                continue;
-            }
-            writer.write_to_device(&buf[..n], None)?;
-            if !started {
-                player.start_stream()?;
-                started = true;
-            }
-            buf = &buf[n..];
+        if stdin.write_all(&bytes).is_err() {
+            break;
         }
     }
-    if started {
-        player.stop_stream()?;
-    }
+    drop(stdin);
+    let _ = child.wait();
     Ok(())
 }
 pub struct Player {

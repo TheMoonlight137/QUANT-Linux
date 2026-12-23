@@ -359,34 +359,70 @@ impl App {
         ctx.request_repaint();
     }
     fn window_anchor(&self, saved: Option<Pos2>, size: Vec2) -> Option<Pos2> {
-        use windows_sys::Win32::Graphics::Gdi::*;
-        let h = self.a.hwnd as _;
-        if self.a.hwnd == 0 {
-            return saved;
-        }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as _,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) }
-            == 0
+        #[cfg(windows)]
         {
-            return saved;
+            use windows_sys::Win32::Graphics::Gdi::*;
+            let h = self.a.hwnd as _;
+            if self.a.hwnd == 0 {
+                return saved;
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as _,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) }
+                == 0
+            {
+                return saved;
+            }
+            let work = info.rcWork;
+            let scale = self.a.ctx.pixels_per_point();
+            let min = pos2(work.left as f32 / scale, work.top as f32 / scale);
+            let max = pos2(work.right as f32 / scale, work.bottom as f32 / scale);
+            let bounds = Rect::from_min_max(min, max);
+            let center = self
+                .a
+                .ctx
+                .input(|i| i.viewport().outer_rect.map(|r| r.center()))
+                .unwrap_or(bounds.center());
+            let target = saved
+                .filter(|p| bounds.contains(*p))
+                .unwrap_or(center - size / 2.);
+            Some(pos2(
+                target.x.clamp(min.x, (max.x - size.x).max(min.x)),
+                target.y.clamp(min.y, (max.y - size.y).max(min.y)),
+            ))
         }
-        let work = info.rcWork;
-        let scale = self.a.ctx.pixels_per_point();
-        let min = pos2(work.left as f32 / scale, work.top as f32 / scale);
-        let max = pos2(work.right as f32 / scale, work.bottom as f32 / scale);
-        let bounds = Rect::from_min_max(min, max);
-        let center = self
-            .a
-            .ctx
-            .input(|i| i.viewport().outer_rect.map(|r| r.center()))
-            .unwrap_or(bounds.center());
-        let target = saved
-            .filter(|p| bounds.contains(*p))
-            .unwrap_or(center - size / 2.);
-        Some(target.clamp(min, (max - size).max(min)))
+        #[cfg(not(windows))]
+        {
+            // Clamp the restored position into one of the connected monitors.
+            // Wayland compositors may still place the first window themselves.
+            let scale = self.a.ctx.pixels_per_point();
+            let ms = super::monitors();
+            let bounds = ms.iter().find(|r| {
+                saved.is_some_and(|p| {
+                    p.x >= r.left as f32 / scale
+                        && p.y >= r.top as f32 / scale
+                        && p.x < r.right as f32 / scale
+                        && p.y < r.bottom as f32 / scale
+                })
+            });
+            let Some(r) = bounds else { return saved };
+            let min = pos2(r.left as f32 / scale, r.top as f32 / scale);
+            let max = pos2(r.right as f32 / scale, r.bottom as f32 / scale);
+            let center = self
+                .a
+                .ctx
+                .input(|i| i.viewport().outer_rect.map(|r| r.center()))
+                .unwrap_or(min + (max - min) / 2.);
+            let target = saved
+                .filter(|p| p.x >= min.x && p.y >= min.y && p.x < max.x && p.y < max.y)
+                .unwrap_or(center - size / 2.);
+            Some(pos2(
+                target.x.clamp(min.x, (max.x - size.x).max(min.x)),
+                target.y.clamp(min.y, (max.y - size.y).max(min.y)),
+            ))
+        }
     }
     pub fn go(&mut self, id: &str) {
         self.limiter.leave();

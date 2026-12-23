@@ -1,0 +1,104 @@
+# Build QUANT on Linux
+
+This fork keeps the original Rust + egui interface and replaces the Windows
+capture, audio and shell integrations with Linux tools. It is developed and
+tested on Arch Linux / Hyprland (Wayland).
+
+## Dependencies
+
+Arch / CachyOS:
+
+```bash
+sudo pacman -S --needed base-devel rust ffmpeg nodejs yt-dlp \
+  wf-recorder grim slurp hyprpicker wl-clipboard \
+  tesseract tesseract-data-eng tesseract-data-ces \
+  onnxruntime-cpu gtk3 libayatana-appindicator \
+  xorg-xrandr libx11 libxrandr
+```
+
+Optional:
+
+- `tesseract-data-<lang>` for other OCR languages (for example
+  `tesseract-data-deu`, `tesseract-data-pol`).
+- `ydotool` (with `ydotoold` running) for the auto-clicker and phone touchpad.
+  X11 sessions can use `xdotool` instead.
+- `playerctl` for the media title in the Island/Pulse previews.
+
+Global shortcuts (recording, replay, clip, screenshot) are read directly from
+`/dev/input/event*`. Add yourself to the `input` group and log in again:
+
+```bash
+sudo gpasswd -a "$USER" input
+```
+
+The default shortcuts are `Ctrl+Alt+Shift+F8` (replay), `Ctrl+Alt+Shift+F9`
+(record) and `Ctrl+Alt+Shift+F10` (save clip). They deliberately include Shift:
+`Ctrl+Alt+F1..F12` are kernel virtual-terminal switches and must not be used as
+application shortcuts. Older profiles that used the Windows defaults are
+migrated automatically.
+
+## Build
+
+```bash
+cargo check --locked --all-targets
+cargo test --lib
+cargo test --bin QUANT
+cargo build --release
+```
+
+The release binary is `target/release/QUANT`. The optional background-removal
+model `u2netp.onnx` is not stored in git (see `.gitignore`); the install script
+downloads and verifies it (SHA-256 from `tools.sha256`).
+
+## Install
+
+```bash
+./install-linux.sh
+```
+
+This copies `QUANT` and `tools/u2netp.onnx` to `~/.local/lib/quant`, links
+`~/.local/bin/QUANT`, and adds a desktop entry and icon. Runtime helpers
+(`ffmpeg`, `ffprobe`, `node`, `yt-dlp`, `onnxruntime`) are taken from `PATH` and
+system libraries.
+
+Without installing, run the built binary from the repository root so it finds
+`tools/`:
+
+```bash
+cargo run --release
+```
+
+## Linux backend notes
+
+| Area | Linux implementation |
+| --- | --- |
+| Screen clipping & recording | `wf-recorder` (MPEG-TS H.264 on stdout, demuxed in Rust, muxed with ffmpeg). Works on Hyprland and other wlroots compositors. |
+| Screenshots | `grim` for capture, `slurp` for area selection, `hyprpicker` for colour picking. X11 fallback uses `ffmpeg -f x11grab`. |
+| Audio playback / recording | PipeWire/PulseAudio through `pw-cat` and `pactl` (`@DEFAULT_MONITOR@`, `@DEFAULT_SOURCE@`, `@DEFAULT_SINK@`). |
+| App mixer | Per-application volumes from `pactl list sink-inputs`; microphone boost is applied in software to recordings/listening. |
+| OCR | Tesseract CLI (`--psm 6`); languages are mapped from the UI codes to Tesseract codes. |
+| Clipboard files | `wl-copy --type text/uri-list` on Wayland, `xclip` on X11. |
+| Trash | Freedesktop trash in `~/.local/share/Trash`, including files on other mounts. |
+| Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via libayatana-appindicator. |
+| Updates | Version check works, but the published installers are Windows packages; installing an update on Linux fails gracefully. |
+
+### Known limitations on Linux
+
+- **Display colour / gamma:** uses XRandR gamma ramps; Wayland compositors
+  generally do not expose monitor gamma, so adjusting a Wayland output reports
+  that the monitor cannot be changed.
+- **Limiter:** the Windows traffic limiter uses WinDivert; on Linux the panel is
+  present but reports that limiting is unavailable.
+- **Uninstaller / file recovery:** still target Windows registry entries and
+  Windows File Recovery, so they list no items / do not launch recovery on Linux.
+- **Floating badges / Island / Pocket / Portal surfaces:** the Wayland layer
+  overlay is not implemented; the island previews are placeholders and the
+  recording/clip status is shown in the main window and sidebar.
+- **Screenshot colour key (`C`) / window click selection:** area and whole
+  screen capture work; the single-pixel shortcut from the Windows overlay is
+  not wired.
+- **Phone camera / virtual camera and microphone:** these rely on Windows
+  virtual devices (VB-CABLE, OBS virtual camera, etc.) and are experimental on
+  Linux.
+- **Hide QUANT while recording:** hiding uses the windowing backend's hide
+  command; restore through the tray icon or a shortcut.

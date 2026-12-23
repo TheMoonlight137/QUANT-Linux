@@ -22,8 +22,10 @@ impl Drop for Reader {
 }
 
 fn decode(img: &image::RgbImage, lang: Option<&Languages>) -> Result<String> {
+    #[cfg(windows)]
     wasapi::initialize_mta().ok().map_err(err)?;
     let result = recognize(img, lang.map(|l| l.source.as_str()).unwrap_or("auto")).map_err(err);
+    #[cfg(windows)]
     unsafe {
         wasapi::deinitialize();
     }

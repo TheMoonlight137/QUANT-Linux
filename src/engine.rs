@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Read,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -78,19 +77,52 @@ pub fn tools() -> PathBuf {
             return root.join("tools");
         }
     }
+    #[cfg(not(windows))]
+    if !dir.is_dir()
+        && let Ok(cwd) = std::env::current_dir()
+        && cwd.join("Cargo.toml").is_file()
+        && cwd.join("tools").is_dir()
+    {
+        return cwd.join("tools");
+    }
     dir
 }
 /// Bundled copy next to QUANT.exe first, otherwise whatever the system PATH provides.
 pub fn tool(name: &str) -> PathBuf {
     let bundled = tools().join(name);
     if bundled.is_file() {
-        bundled
-    } else {
-        PathBuf::from(name)
+        return bundled;
     }
+    #[cfg(not(windows))]
+    {
+        // Bundles authored for Windows name executables *.exe; use native tools.
+        let native = name.strip_suffix(".exe").unwrap_or(name);
+        let bundled_native = tools().join(native);
+        if bundled_native.is_file() {
+            return bundled_native;
+        }
+        // Resolve PATH entries to an absolute path so callers can tell
+        // "found" from "missing" without spawning the program.
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(native);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        return PathBuf::from(native);
+    }
+    #[cfg(windows)]
+    PathBuf::from(name)
 }
 pub fn hidden(mut cmd: Command) -> Command {
-    cmd.creation_flags(0x08000000).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.stdin(Stdio::null());
     cmd
 }
 /// RGBA8 pixels in display orientation followed by little-endian width and height.
@@ -187,8 +219,8 @@ pub fn dependencies() -> std::collections::BTreeMap<&'static str, Vec<&'static s
     if !on_path("node.exe") {
         media.push("Node.js");
     }
-    if !dir.join("yt-dlp.exe").is_file() {
-        media.push("yt-dlp.exe");
+    if !tool("yt-dlp.exe").is_absolute() {
+        media.push("yt-dlp");
     }
     for &id in ONLINE {
         missing.insert(id, media.clone());
@@ -197,10 +229,17 @@ pub fn dependencies() -> std::collections::BTreeMap<&'static str, Vec<&'static s
     if !dir.join("u2netp.onnx").is_file() {
         cutout.push("u2netp.onnx");
     }
-    if !on_path("onnxruntime.dll")
-        && !std::env::var_os("SystemRoot")
-            .is_some_and(|p| PathBuf::from(p).join("System32/onnxruntime.dll").is_file())
-    {
+    #[cfg(windows)]
+    let ort_present = on_path("onnxruntime.dll")
+        || std::env::var_os("SystemRoot")
+            .is_some_and(|p| PathBuf::from(p).join("System32/onnxruntime.dll").is_file());
+    #[cfg(not(windows))]
+    let ort_present = dir.join("libonnxruntime.so").is_file()
+        || std::env::var_os("ORT_DYLIB_PATH").is_some_and(|p| Path::new(&p).is_file())
+        || ["/usr/lib/libonnxruntime.so", "/usr/local/lib/libonnxruntime.so"]
+            .iter()
+            .any(|p| Path::new(p).is_file());
+    if !ort_present {
         cutout.push("ONNX Runtime");
     }
     missing.insert("cutout", cutout);
@@ -247,7 +286,7 @@ pub fn dependencies() -> std::collections::BTreeMap<&'static str, Vec<&'static s
     ] {
         missing.insert(
             item,
-            if dir.join("node.exe").is_file() {
+            if tool("node.exe").is_absolute() {
                 vec![]
             } else {
                 vec!["Node.js"]
@@ -576,7 +615,7 @@ fn yt(job: &Job, dir: &Path) -> Result<Command> {
 }
 
 fn yt_command(job: &Job, dir: &Path, mode: download::Mode) -> Result<Command> {
-    let mut cmd = Command::new(tools().join("yt-dlp.exe"));
+    let mut cmd = Command::new(tool("yt-dlp.exe"));
     cmd.current_dir(dir).args([
         "--ignore-config",
         "--no-playlist",
@@ -768,9 +807,14 @@ pub(crate) fn run(mut cmd: Command, dir: &Path, cancel: &AtomicBool) -> Result<(
     let log = dir.join("stderr.log");
     let report = Path::new(cmd.get_program())
         .file_name()
-        .is_some_and(|s| s == "yt-dlp.exe");
+        .is_some_and(|s| s.to_string_lossy().starts_with("yt-dlp"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so cancellation also stops yt-dlp's ffmpeg child.
+        cmd.process_group(0);
+    }
     let mut child = cmd
-        .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(if report {
             Stdio::piped()
@@ -821,10 +865,20 @@ pub(crate) fn run(mut cmd: Command, dir: &Path, cancel: &AtomicBool) -> Result<(
             return Err(line.chars().take(350).collect());
         }
         if cancel.load(Ordering::SeqCst) {
-            let _ = Command::new("taskkill.exe")
-                .creation_flags(0x08000000)
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .output();
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill.exe")
+                    .creation_flags(0x08000000)
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-9", &format!("-{}", child.id())])
+                    .output();
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err("Zrušeno".into());
@@ -869,8 +923,7 @@ pub fn publish(path: &Path, output: &Path) -> Result<PathBuf> {
 // Some clip services advertise only the source format or omit its dimensions.
 fn cap_video(file: PathBuf, max: &str, dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     check(cancel)?;
-    let height = Command::new(tool("ffprobe.exe"))
-        .creation_flags(0x08000000)
+    let height = hidden(Command::new(tool("ffprobe.exe")))
         .args([
             "-v",
             "error",

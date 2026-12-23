@@ -57,6 +57,16 @@ fn wide(s: &str) -> Vec<u16> {
 fn string(s: &[u16]) -> String {
     String::from_utf16_lossy(s.split(|n| *n == 0).next().unwrap_or_default())
 }
+fn wide_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while unsafe { *p.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
 fn paths(files: &[PathBuf]) -> String {
     files
         .iter()
@@ -362,7 +372,7 @@ fn run(live: Arc<Mutex<Live>>, app: AppHandle) {
                 if ptr.is_null() {
                     break;
                 }
-                let msg = unsafe { windows::core::PCWSTR(ptr).to_string() }.unwrap_or_default();
+                let msg = wide_string(ptr);
                 match msg.as_str() {
                     "keyError" => live.lock().unwrap().key_error = true,
                     "dropError" => live.lock().unwrap().problem = true,
@@ -847,14 +857,25 @@ fn archive(files: &[PathBuf], out: &Path) -> Result<PathBuf> {
         }
     }
     let zip = dir.path().join("Pocket.zip");
-    let tar =
-        PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?).join("System32/tar.exe");
-    let result = engine::hidden(std::process::Command::new(tar))
-        .args(["-a", "-cf"])
+    #[cfg(windows)]
+    let result = {
+        let tar =
+            PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?).join("System32/tar.exe");
+        engine::hidden(std::process::Command::new(tar))
+            .args(["-a", "-cf"])
+            .arg(&zip)
+            .arg("-C")
+            .arg(&stage)
+            .arg(".")
+            .output()
+            .map_err(err)?
+    };
+    #[cfg(not(windows))]
+    let result = engine::hidden(std::process::Command::new("zip"))
+        .args(["-q", "-r", "-y"])
         .arg(&zip)
-        .arg("-C")
-        .arg(&stage)
         .arg(".")
+        .current_dir(&stage)
         .output()
         .map_err(err)?;
     if !result.status.success() {
@@ -1190,7 +1211,7 @@ mod tests {
             let event = if p.is_null() {
                 String::new()
             } else {
-                windows::core::PCWSTR(p).to_string().unwrap()
+                wide_string(p)
             };
             q_close(s);
             assert!(ok);
@@ -1213,5 +1234,174 @@ mod tests {
             );
             assert!((0.0..=100.0).contains(&x.ram));
         }
+    }
+}
+
+
+#[cfg(not(windows))]
+mod native_linux {
+    use super::*;
+    #[repr(C)]
+    struct MeterState {
+        prev_idle: u64,
+        prev_total: u64,
+    }
+    struct SurfaceState {
+        events: std::collections::VecDeque<String>,
+        event_buf: Vec<u16>,
+    }
+    fn meter_ptr(m: *mut c_void) -> Option<&'static mut MeterState> {
+        unsafe { (m as *mut MeterState).as_mut() }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_meter() -> *mut c_void {
+        // Seed counters so the first sample reports actual load instead of 0%.
+        let (idle, total) = cpu_counters();
+        Box::into_raw(Box::new(MeterState { prev_idle: idle, prev_total: total })) as *mut c_void
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_free_meter(m: *mut c_void) {
+        if !m.is_null() {
+            unsafe { drop(Box::from_raw(m as *mut MeterState)) };
+        }
+    }
+    fn cpu_counters() -> (u64, u64) {
+        let Ok(text) = std::fs::read_to_string("/proc/stat") else { return (0, 0) };
+        let Some(line) = text.lines().find(|l| l.starts_with("cpu ")) else { return (0, 0) };
+        let vals: Vec<u64> = line.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+        if vals.len() < 4 { return (0, 0); }
+        let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+        let total: u64 = vals.iter().sum();
+        (idle, total)
+    }
+    fn mem_used_percent() -> f64 {
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return -1.0 };
+        let get = |key: &str| -> Option<f64> {
+            text.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok())
+        };
+        match (get("MemTotal:"), get("MemAvailable:")) {
+            (Some(total), Some(avail)) if total > 0.0 => (total - avail) / total * 100.0,
+            _ => -1.0,
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_sample(m: *mut c_void, out: *mut Sample) {
+        if m.is_null() || out.is_null() { return; }
+        let cpu = if let Some(state) = meter_ptr(m) {
+            let (idle, total) = cpu_counters();
+            let di = idle.saturating_sub(state.prev_idle) as f64;
+            let dt = total.saturating_sub(state.prev_total) as f64;
+            state.prev_idle = idle;
+            state.prev_total = total;
+            if dt > 0.0 { ((dt - di) / dt * 100.0).clamp(0.0, 100.0) } else { -1.0 }
+        } else { -1.0 };
+        let s = unsafe { &mut *out };
+        *s = Sample {
+            cpu,
+            ram: mem_used_percent(),
+            disk: -1.0,
+            gpu: -1.0,
+            vram: -1.0,
+            capacity: -1.0,
+            temp: -1.0,
+            proc_cpu: -1.0,
+            io: -1.0,
+            proc_gpu: -1.0,
+            cpu_name: [0; 80],
+            io_name: [0; 80],
+            gpu_name: [0; 80],
+        };
+        let put = |dst: &mut [u16; 80], text: &str| {
+            for (d, c) in dst.iter_mut().zip(text.encode_utf16()) { *d = c; }
+        };
+        put(&mut s.cpu_name, &std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|t| t.lines().find(|l| l.starts_with("model name")).map(|l| l.split_once(':').map(|x| x.1.trim()).unwrap_or("").to_owned()))
+            .unwrap_or_else(|| "Linux CPU".into()));
+        put(&mut s.gpu_name, "Linux");
+        put(&mut s.io_name, "Disk");
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_surface() -> *mut c_void {
+        Box::into_raw(Box::new(SurfaceState {
+            events: std::collections::VecDeque::new(),
+            event_buf: Vec::new(),
+        })) as *mut c_void
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_close(s: *mut c_void) {
+        if !s.is_null() { unsafe { drop(Box::from_raw(s as *mut SurfaceState)) }; }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_event(s: *mut c_void) -> *const u16 {
+        if s.is_null() { return std::ptr::null(); }
+        let state = unsafe { &mut *(s as *mut SurfaceState) };
+        if let Some(event) = state.events.pop_front() {
+            state.event_buf = event.encode_utf16().chain([0]).collect();
+            state.event_buf.as_ptr()
+        } else {
+            std::ptr::null()
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_tick(_s: *mut c_void, _flags: i32, _status: *const u16, _stats: *const u16, _track: *const u16, _paths: *const u16, _n: i32) -> i32 {
+        120
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_drag(_paths: *const u16) -> i32 { 0 }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_track(out: *mut u16, size: i32) {
+        if out.is_null() || size <= 0 { return; }
+        let text = std::process::Command::new("playerctl")
+            .args(["metadata", "--format", "{{artist}} – {{title}}"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().take(size as usize - 1).collect();
+        unsafe {
+            for (i, c) in units.iter().enumerate() { *out.add(i) = *c; }
+            *out.add(units.len()) = 0;
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_preview(pixels: *mut u8, w: i32, h: i32, kind: i32, _en: bool, _drag: bool, _title: *const u16, _stats: *const u16, _count: i32) {
+        if pixels.is_null() || w <= 0 || h <= 0 { return; }
+        let total = (w * h * 4) as usize;
+        let buf = unsafe { std::slice::from_raw_parts_mut(pixels, total) };
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let f = y as f32 / h as f32;
+                let (r, g, b) = match kind {
+                    1 => (24.0 + 14.0 * f, 21.0 + 12.0 * f, 18.0 + 30.0 * f),
+                    _ => (22.0 + 8.0 * f, 20.0 + 8.0 * f, 26.0 + 22.0 * f),
+                };
+                // Rounded card corners match the floating surface silhouette.
+                let radius = 14.0f32;
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let dx = (radius - px).max(0.0).max(px - (w as f32 - radius));
+                let dy = (radius - py).max(0.0).max(py - (h as f32 - radius));
+                let inside = dx * dx + dy * dy <= radius * radius;
+                // The caller swaps R and B; provide BGRA.
+                buf[i] = b as u8;
+                buf[i + 1] = g as u8;
+                buf[i + 2] = r as u8;
+                buf[i + 3] = if inside { 255 } else { 0 };
+            }
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn q_test_drop(s: *mut c_void, path: *const u16) -> bool {
+        if s.is_null() || path.is_null() { return false; }
+        let state = unsafe { &mut *(s as *mut SurfaceState) };
+        let path = wide_string(path);
+        if path.is_empty() || !std::path::Path::new(&path).exists() {
+            return false;
+        }
+        state.events.push_back(format!("pocket\n{path}"));
+        true
     }
 }

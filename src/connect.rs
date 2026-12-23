@@ -6,8 +6,10 @@ use std::{
     process::{Child, Command, Stdio},
     thread,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+#[cfg(windows)]
 fn actions(msg: &V) -> Vec<INPUT> {
     let mut list = Vec::new();
     let mouse = |flags, dx, dy, wheel: i32| INPUT {
@@ -79,18 +81,123 @@ fn actions(msg: &V) -> Vec<INPUT> {
     }
     list
 }
+#[cfg(windows)]
+fn dispatch_input(msg: &V) {
+    let list = actions(msg);
+    if !list.is_empty() {
+        unsafe {
+            SendInput(
+                list.len() as _,
+                list.as_ptr(),
+                std::mem::size_of::<INPUT>() as _,
+            );
+        }
+    }
+}
+
+/// Translate a phone input message into local commands. On Linux pointer and
+/// keyboard events are injected through the session's input tools; the same
+/// allow-list of actions as on Windows is kept.
+#[cfg(not(windows))]
+fn actions(msg: &V) -> Vec<Vec<String>> {
+    let mut list: Vec<Vec<String>> = Vec::new();
+    let delta = |k: &str| msg[k].as_i64().unwrap_or_default().clamp(-300, 300);
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has = |name: &str| {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|p| p.join(name).is_file())
+        })
+    };
+    let cmd = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+    let key = |name: &str| -> Vec<String> {
+        if wayland && has("wtype") {
+            cmd(&["wtype", "-k", name])
+        } else {
+            cmd(&["xdotool", "key", "--clearmodifiers", name])
+        }
+    };
+    let click = |button: &str| -> Vec<String> {
+        if has("xdotool") {
+            cmd(&["xdotool", "click", button])
+        } else {
+            let code = match button { "1" => "0xC0", "3" => "0xC1", _ => "0xC0" };
+            cmd(&["ydotool", "click", code])
+        }
+    };
+    match msg["k"].as_str().unwrap_or_default() {
+        "move" => {
+            let (dx, dy) = (delta("x"), delta("y"));
+            if dx == 0 && dy == 0 {
+                return list;
+            }
+            if let Ok(out) = Command::new("hyprctl").arg("cursorpos").output()
+                && out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+                && let Some((x, y)) = text.trim().split_once(',')
+                && let (Ok(x), Ok(y)) = (x.trim().parse::<i64>(), y.trim().parse::<i64>())
+            {
+                let (nx, ny) = (x + dx, y + dy);
+                list.push(cmd(&["hyprctl", "dispatch", "movecursor", &nx.to_string(), &ny.to_string()]));
+            } else {
+                list.push(cmd(&["xdotool", "mousemove_relative", "--", &dx.to_string(), &dy.to_string()]));
+            }
+        }
+        "left" => list.push(click("1")),
+        "right" => list.push(click("3")),
+        "up" => list.push(if has("xdotool") { cmd(&["xdotool", "click", "4"]) } else { cmd(&["ydotool", "click", "0x40"]) }),
+        "down" => list.push(if has("xdotool") { cmd(&["xdotool", "click", "5"]) } else { cmd(&["ydotool", "click", "0x41"]) }),
+        "text" => {
+            let text: String = msg["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(400)
+                .collect();
+            if !text.is_empty() {
+                if wayland && has("wtype") {
+                    list.push(vec!["wtype".into(), "--".into(), text]);
+                } else {
+                    list.push(vec!["xdotool".into(), "type".into(), "--delay".into(), "12".into(), "--".into(), text]);
+                }
+            }
+        }
+        "erase" => list.push(key("BackSpace")),
+        "delete" => list.push(key("Delete")),
+        "cursorLeft" => list.push(key("Left")),
+        "cursorRight" => list.push(key("Right")),
+        "space" => list.push(key("space")),
+        "back" => list.push(key("Prior")),
+        "forward" => list.push(key("Next")),
+        "play" => list.push(key("XF86AudioPlay")),
+        "prev" => list.push(key("XF86AudioPrev")),
+        "next" => list.push(key("XF86AudioNext")),
+        "less" => list.push(cmd(&["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"])),
+        "more" => list.push(cmd(&["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"])),
+        _ => {}
+    }
+    list
+}
+
+#[cfg(not(windows))]
+fn dispatch_input(msg: &V) {
+    for args in actions(msg) {
+        if let Some((program, rest)) = args.split_first() {
+            let _ = Command::new(program)
+                .args(rest)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 pub(super) fn media(key: &str) {
     if !matches!(key, "play" | "prev" | "next" | "less" | "more") {
         return;
     }
-    let list = actions(&json!({"k":key}));
-    unsafe {
-        SendInput(
-            list.len() as _,
-            list.as_ptr(),
-            std::mem::size_of::<INPUT>() as _,
-        );
-    }
+    dispatch_input(&json!({"k":key}));
 }
 enum Event {
     Info(V),
@@ -218,7 +325,7 @@ impl Link {
             (tls.cert.pem(), tls.key_pair.serialize_pem())
         };
         let config = json!({"ip":ip,"bookmark":bookmark,"portal":portal,"mode":mode,"en":en,"cert":cert,"key":key,"html":include_str!("../ui/mobile.html")});
-        let mut child = engine::hidden(Command::new(engine::tools().join("node.exe")))
+        let mut child = engine::hidden(Command::new(engine::tool("node.exe")))
             .env_remove("NODE_OPTIONS")
             .args(["-e", include_str!("../ui/bridge.cjs")])
             .stdin(Stdio::piped())
@@ -293,15 +400,8 @@ impl Link {
                         continue;
                     }
                     if mode == "touchpad" && v["input"].is_object() {
-                        let inputs = actions(&v["input"]);
-                        if !inputs.is_empty() && active.load(SeqCst) {
-                            unsafe {
-                                SendInput(
-                                    inputs.len() as _,
-                                    inputs.as_ptr(),
-                                    std::mem::size_of::<INPUT>() as _,
-                                );
-                            }
+                        if active.load(SeqCst) {
+                            dispatch_input(&v["input"]);
                         }
                         continue;
                     }
@@ -863,6 +963,7 @@ impl Panel {
         }
     }
 }
+#[cfg(windows)]
 #[test]
 fn allowed_controls_only() {
     assert!(actions(&json!({"k":"unknown"})).is_empty());
@@ -892,7 +993,7 @@ fn paired_loopback_only() {
     portal.portal_text("Here");
     let relay = portal.portal_start(folder.path().into()).unwrap();
     let cfg = json!({"portal":relay,"ip":"127.0.0.1","en":false,"jpeg":encoded,"cert":tls.cert.pem(),"key":tls.key_pair.serialize_pem(),"html":include_str!("../ui/mobile.html"),"script":include_str!("../ui/bridge.cjs")});
-    let mut child = engine::hidden(Command::new(engine::tools().join("node.exe")))
+    let mut child = engine::hidden(Command::new(engine::tool("node.exe")))
         .args(["-e", include_str!("../ui/bridge.test.cjs")])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())

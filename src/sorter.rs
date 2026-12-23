@@ -3,13 +3,17 @@ use controls::{button, choice, font};
 use layout::{green, MUTED, RED, TEXT, tr};
 use std::{
     io::{Read, Write},
+    time::SystemTime,
+};
+#[cfg(windows)]
+use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    time::SystemTime,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::*;
 type R<T> = std::result::Result<T, String>;
 
@@ -173,12 +177,19 @@ fn valid(folder: &str) -> bool {
     folder.split(['\\', '/']).count() <= 8 && folder.split(['\\', '/']).all(component)
 }
 fn acceptable(m: &fs::Metadata) -> bool {
-    m.file_attributes()
-        & (FILE_ATTRIBUTE_HIDDEN
-            | FILE_ATTRIBUTE_SYSTEM
-            | FILE_ATTRIBUTE_REPARSE_POINT
-            | FILE_ATTRIBUTE_OFFLINE)
-        == 0
+    #[cfg(windows)]
+    {
+        m.file_attributes()
+            & (FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_OFFLINE)
+            == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !m.file_type().is_symlink()
+    }
 }
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 struct Stamp {
@@ -188,6 +199,7 @@ struct Stamp {
     modified: u64,
     created: u64,
 }
+#[cfg(windows)]
 fn stamp(path: &Path) -> R<Stamp> {
     let f = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -208,6 +220,22 @@ fn stamp(path: &Path) -> R<Stamp> {
         len: m.len(),
         modified: m.last_write_time(),
         created: m.creation_time(),
+    })
+}
+#[cfg(not(windows))]
+fn stamp(path: &Path) -> R<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).map_err(err)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("file".into());
+    }
+    Ok(Stamp {
+        volume: meta.dev() as u32,
+        index: meta.ino(),
+        len: meta.len(),
+        modified: meta.mtime() as u64 * 1_000_000_000 + meta.mtime_nsec() as u64,
+        // ctime changes on rename; keep a stable sentinel so undo can verify the file.
+        created: 0,
     })
 }
 struct Item {
@@ -265,6 +293,10 @@ fn scan(root: &Path, rules: &[Rule]) -> R<(Vec<Item>, usize)> {
             continue;
         }
         let path = entry.path();
+        #[cfg(not(windows))]
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() || !acceptable(&meta) {
             continue;
@@ -394,10 +426,18 @@ fn move_one(root: &Path, op: &Operation, create: Option<&mut Vec<PathBuf>>) -> R
     if !undo {
         check_dirs(root, &op.folder, create)?;
     }
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    // Zero flags: same volume only. Existing names are never replaced.
-    if unsafe { MoveFileExW(wide(&from).as_ptr(), wide(&to).as_ptr(), 0) } == 0 {
-        return Err(err(std::io::Error::last_os_error()));
+    #[cfg(windows)]
+    {
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        // Zero flags: same volume only. Existing names are never replaced.
+        if unsafe { MoveFileExW(wide(&from).as_ptr(), wide(&to).as_ptr(), 0) } == 0 {
+            return Err(err(std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Hard link + unlink is atomic for the destination and never replaces it.
+        crate::system::move_without_overwrite(&from, &to)?;
     }
     Ok(())
 }

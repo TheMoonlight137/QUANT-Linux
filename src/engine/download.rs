@@ -125,8 +125,7 @@ fn attempts(
 }
 
 fn verify(path: &Path, video: bool) -> Result<()> {
-    let out = Command::new(tool("ffprobe.exe"))
-        .creation_flags(0x08000000)
+    let out = hidden(Command::new(tool("ffprobe.exe")))
         .args([
             "-v",
             "error",

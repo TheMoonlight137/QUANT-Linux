@@ -1,174 +1,73 @@
-//! Render decoded frames in the same surface as the timeline. MFPlay owns
-//! the playback clock and audio. No video window is put above the canvas.
-use super::*;
-use windows::Win32::System::Com::COINIT_MULTITHREADED;
-use windows::core::{GUID, Interface};
-const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+//! Decode preview frames for the timeline with ffmpeg and draw them in the canvas.
+#[cfg(windows)]
+include!("platform/windows/frames.rs");
 
+#[cfg(not(windows))]
+use super::*;
+#[cfg(not(windows))]
+use std::path::PathBuf;
+
+#[cfg(not(windows))]
 struct Decoder {
-    source: IMFSourceReader,
-    native: Option<u64>,
-    last: i64,
-    until: i64,
-    eof: bool,
+    path: PathBuf,
+    width: u32,
+    height: u32,
 }
+#[cfg(not(windows))]
 impl Decoder {
     fn new(path: &Path) -> Result<Self> {
-        unsafe {
-            let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 1).map_err(err)?;
-            let attrs = attrs.unwrap();
-            attrs
-                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
-                .map_err(err)?;
-            let source = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)
-                .map_err(err)?;
-            source
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .map_err(err)?;
-            source.SetStreamSelection(VIDEO, true).map_err(err)?;
-            let native = source
-                .GetNativeMediaType(VIDEO, 0)
-                .and_then(|m| m.GetUINT64(&MF_MT_FRAME_SIZE))
-                .ok();
-            let mt = MFCreateMediaType().map_err(err)?;
-            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(err)?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(err)?;
-            source.SetCurrentMediaType(VIDEO, None, &mt).map_err(err)?;
-            Ok(Self {
-                source,
-                native,
-                last: -1,
-                until: 0,
-                eof: false,
-            })
+        let probe = quant::engine::hidden(std::process::Command::new(quant::engine::tool("ffprobe.exe")))
+            .args([
+                "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=width,height", "-of", "csv=p=0:s=x",
+            ])
+            .arg(path)
+            .output()
+            .map_err(err)?;
+        if !probe.status.success() {
+            return Err("Unsupported video".into());
         }
+        let text = String::from_utf8_lossy(&probe.stdout);
+        let line = text.lines().find(|l| !l.trim().is_empty()).ok_or("No video frames")?;
+        let mut parts = line.trim().split('x');
+        let (w, h) = (
+            parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0),
+            parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0),
+        );
+        if w < 1.0 || h < 1.0 || w > 8192.0 || h > 8192.0 {
+            return Err("Video dimensions".into());
+        }
+        // Keep preview memory and decoding bounded for 4K sources.
+        let scale = (1280.0 / w).min(1.0);
+        let width = ((w * scale).round() as u32).max(1);
+        let height = ((h * scale).round() as u32).max(1);
+        Ok(Self { path: path.to_owned(), width, height })
     }
+    /// Returns a frame at `at` in 100 ns units, or None when no frame is available.
     fn read(&mut self, at: i64) -> Result<Option<ColorImage>> {
-        unsafe {
-            if at < self.last - 10000 || at > self.until + 10_000_000 {
-                self.source
-                    .SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at))
-                    .map_err(err)?;
-                self.last = -1;
-                self.until = 0;
-                self.eof = false;
-            }
-            if self.eof || at < self.until {
-                return Ok(None);
-            }
-            let mut candidate = None;
-            for _ in 0..600 {
-                let (mut flags, mut time, mut sample) = (0, 0, None);
-                self.source
-                    .ReadSample(
-                        VIDEO,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        Some(&mut time),
-                        Some(&mut sample),
-                    )
-                    .map_err(err)?;
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    self.eof = true;
-                    break;
-                }
-                if let Some(frame) = sample {
-                    let span = frame.GetSampleDuration().unwrap_or(333333).max(1);
-                    self.last = time;
-                    self.until = time + span;
-                    candidate = Some(frame);
-                    if self.until > at {
-                        break;
-                    }
-                }
-            }
-            let Some(frame) = candidate else {
-                return if self.last < 0 {
-                    Err("No video frames".into())
-                } else {
-                    Ok(None)
-                };
-            };
-            let mt = self.source.GetCurrentMediaType(VIDEO).map_err(err)?;
-            let dims = mt.GetUINT64(&MF_MT_FRAME_SIZE).map_err(err)?;
-            let (w, h) = ((dims >> 32) as usize, dims as u32 as usize);
-            if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 33554432 {
-                return Err("Video dimensions".into());
-            }
-            let buf = frame.ConvertToContiguousBuffer().map_err(err)?;
-            // H.264 frames may be padded to a macroblock boundary. Respect
-            // the display aperture while retaining the decoder's row pitch.
-            let (mut width, mut height) = self
-                .native
-                .map(|n| ((n >> 32) as usize, n as u32 as usize))
-                .filter(|&(x, y)| x > 0 && y > 0 && x <= w && y <= h && w - x < 32 && h - y < 32)
-                .unwrap_or((w, h));
-            let (mut left, mut top) = (0, 0);
-            for attr in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
-                let mut raw = [0_u8; 16];
-                let mut len = 0;
-                if mt.GetBlob(&attr, &mut raw, Some(&mut len)).is_ok() && len == 16 {
-                    let x = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-                    let y = u16::from_le_bytes([raw[6], raw[7]]) as usize;
-                    let dx = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-                    let dy = u32::from_le_bytes(raw[12..].try_into().unwrap()) as usize;
-                    if dx > 0 && dy > 0 && x + dx <= w && y + dy <= h && (dx < w || dy < h) {
-                        (left, top, width, height) = (x, y, dx, dy);
-                        break;
-                    }
-                }
-            }
-            let mut pixels = vec![Color32::BLACK; width * height];
-            let mut copy = |ptr: *const u8, stride: i32| {
-                for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-                    let line = std::slice::from_raw_parts(
-                        ptr.offset((y + top) as isize * stride as isize)
-                            .add(left * 4),
-                        width * 4,
-                    );
-                    for (dst, src) in row.iter_mut().zip(line.chunks_exact(4)) {
-                        *dst = Color32::from_rgb(src[2], src[1], src[0]);
-                    }
-                }
-            };
-            let mut ptr = std::ptr::null_mut();
-            if let Ok(two) = buf.cast::<IMF2DBuffer>() {
-                let mut pitch = 0;
-                two.Lock2D(&mut ptr, &mut pitch).map_err(err)?;
-                if ptr.is_null() || (pitch.unsigned_abs() as usize) < w * 4 {
-                    let _ = two.Unlock2D();
-                    return Err("Invalid frame stride".into());
-                }
-                copy(ptr, pitch);
-                two.Unlock2D().map_err(err)?;
-            } else {
-                let stride = mt
-                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                    .unwrap_or((w * 4) as u32) as i32;
-                let pitch = stride.unsigned_abs() as usize;
-                let mut len = 0;
-                buf.Lock(&mut ptr, None, Some(&mut len)).map_err(err)?;
-                if ptr.is_null() || pitch < w * 4 || pitch * h > len as usize {
-                    let _ = buf.Unlock();
-                    return Err("Invalid video buffer".into());
-                }
-                if stride < 0 {
-                    ptr = ptr.add((h - 1) * pitch);
-                }
-                copy(ptr, stride);
-                buf.Unlock().map_err(err)?;
-            }
-            Ok(Some(ColorImage {
-                size: [width, height],
-                pixels,
-            }))
+        let secs = (at.max(0) as f64 / 1e7).max(0.0);
+        let size = format!("{}x{}", self.width, self.height);
+        let out = quant::engine::hidden(std::process::Command::new(quant::engine::tool("ffmpeg.exe")))
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss", &format!("{secs:.3}")])
+            .arg("-i").arg(&self.path)
+            .args(["-frames:v", "1", "-vf", &format!("scale={size}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .map_err(err)?;
+        if !out.status.success() || out.stdout.len() < (self.width * self.height * 3) as usize {
+            return Ok(None);
         }
+        let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
+        for p in out.stdout.chunks_exact(3) {
+            pixels.push(Color32::from_rgb(p[0], p[1], p[2]));
+        }
+        Ok(Some(ColorImage {
+            size: [self.width as usize, self.height as usize],
+            pixels,
+        }))
     }
 }
+
+#[cfg(not(windows))]
 pub(super) struct Frames {
     request: Option<mpsc::Sender<i64>>,
     output: mpsc::Receiver<Result<ColorImage>>,
@@ -177,6 +76,7 @@ pub(super) struct Frames {
     last: i64,
     failed: bool,
 }
+#[cfg(not(windows))]
 impl Drop for Frames {
     fn drop(&mut self) {
         self.request.take();
@@ -186,12 +86,12 @@ impl Drop for Frames {
         }
     }
 }
+#[cfg(not(windows))]
 impl Frames {
     pub(super) fn start(path: PathBuf, ctx: Context) -> Self {
         let (request, input) = mpsc::channel::<i64>();
         let (tx, output) = mpsc::sync_channel(1);
-        let worker = std::thread::spawn(move || unsafe {
-            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let worker = std::thread::spawn(move || {
             let run = || -> Result<()> {
                 let mut decoder = Decoder::new(&path)?;
                 while let Ok(mut at) = input.recv() {
@@ -209,9 +109,6 @@ impl Frames {
             if let Err(e) = run() {
                 let _ = tx.send(Err(e));
                 ctx.request_repaint();
-            }
-            if com {
-                CoUninitialize()
             }
         });
         Self {
@@ -264,7 +161,7 @@ impl Frames {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 pub(super) fn check_clip(path: &Path) {
     let mut decoder = Decoder::new(path).unwrap();
     let first = decoder.read(0).unwrap().unwrap();

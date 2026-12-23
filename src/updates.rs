@@ -36,7 +36,7 @@ fn version(s: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(a)
 }
 fn feed() -> std::process::Command {
-    let mut cmd = engine::hidden(std::process::Command::new(engine::tools().join("node.exe")));
+    let mut cmd = engine::hidden(std::process::Command::new(engine::tool("node.exe")));
     cmd.args(["-e", include_str!("../ui/update.cjs")])
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH");
@@ -51,10 +51,18 @@ pub fn clear_staged() {
         return;
     }
     let path = std::env::temp_dir().join(name);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| {
-        use std::os::windows::fs::MetadataExt;
-        m.is_dir() && m.file_attributes() & 0x400 == 0
-    }) {
+    let staged = fs::symlink_metadata(&path).is_ok_and(|m| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            m.is_dir() && m.file_attributes() & 0x400 == 0
+        }
+        #[cfg(not(windows))]
+        {
+            m.is_dir()
+        }
+    });
+    if !staged {
         return;
     }
     for file in ["QUANT-Setup.exe", "QUANT-Setup.msi"] {
@@ -173,22 +181,29 @@ impl Panel {
             }
         }
         if !busy && let Some(temp) = self.ready.take() {
-            let exe = temp.path().join("QUANT-Setup.exe");
-            if std::process::Command::new(exe)
-                .current_dir(temp.path())
-                .args(["/passive", "/norestart"])
-                .spawn()
-                .is_ok()
+            #[cfg(windows)]
             {
-                // Remember only the randomly named staging directory. Never
-                // remove arbitrary directories or files from the temp root.
-                let folder = temp.keep();
-                if let Some(name) = folder.file_name().and_then(|n| n.to_str()) {
-                    let _ = write("update-stage", &name);
+                let exe = temp.path().join("QUANT-Setup.exe");
+                if std::process::Command::new(exe)
+                    .current_dir(temp.path())
+                    .args(["/passive", "/norestart"])
+                    .spawn()
+                    .is_ok()
+                {
+                    // Remember only the randomly named staging directory. Never
+                    // remove arbitrary directories or files from the temp root.
+                    let folder = temp.keep();
+                    if let Some(name) = folder.file_name().and_then(|n| n.to_str()) {
+                        let _ = write("update-stage", &name);
+                    }
+                    self.installing = true;
+                    return;
                 }
-                self.installing = true;
-                return;
             }
+            // The published installers are Windows packages; a Linux build
+            // cannot execute them. Report the failed launch without running them.
+            #[cfg(not(windows))]
+            drop(temp);
             self.failed = true;
         }
         if auto && self.message.is_none() {

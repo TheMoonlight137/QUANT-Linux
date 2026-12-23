@@ -1,284 +1,354 @@
-use super::capture::Options;
-use std::{
-    collections::VecDeque,
-    io::Write,
-    thread,
-    time::{Duration, Instant},
-};
-use wasapi::{
-    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode,
-    WaveFormat,
-};
+#[cfg(windows)]
+include!("platform/windows/sound.rs");
 
-type Res<T> = Result<T, Box<dyn std::error::Error>>;
-struct Com;
-impl Com {
-    fn open() -> Res<Self> {
-        wasapi::initialize_mta().ok()?;
-        Ok(Self)
-    }
-}
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe { wasapi::deinitialize() }
-    }
-}
-
-pub fn devices() -> Vec<(String, String, bool)> {
-    let mut list = Vec::new();
-    let Ok(_com) = Com::open() else { return list };
-    let Ok(api) = DeviceEnumerator::new() else {
-        return list;
+#[cfg(not(windows))]
+mod linux {
+    use super::super::capture::Options;
+    use serde_json::Value;
+    use std::{
+        collections::VecDeque,
+        io::{Read, Write},
+        process::{Child, Command, Stdio},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
     };
-    for (dir, mic) in [(Direction::Render, false), (Direction::Capture, true)] {
-        if let Ok(devices) = api.get_device_collection(dir) {
-            for i in 0..devices.get_nbr_devices().unwrap_or(0) {
-                if let Ok(d) = devices.get_device_at_index(i)
-                    && let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname())
-                {
-                    list.push((id, name, mic))
-                }
-            }
-        }
-    }
-    list
-}
 
-// The quietest nonzero f32 sample is already above full scale after
-// 920 dB. Bound the exponent, preserving silence even at huge settings.
-#[derive(Clone, Copy)]
-pub struct MicGain(f64);
-impl MicGain {
-    pub fn new(db: f32) -> Self {
-        let db = if db.is_finite() {
-            db.clamp(0., 920.)
-        } else {
-            0.
-        };
-        Self(10_f64.powf(f64::from(db) / 20.))
-    }
-    pub fn sample(self, x: f32) -> f32 {
-        if !x.is_finite() {
-            return 0.;
-        }
-        if self.0 == 1. {
-            return x;
-        }
-        let y = f64::from(x) * self.0;
-        // A soft knee limits the boosted mic before adding any system sound
-        // or scaling by the independent listening volume.
-        let excess = y.abs() - 0.75;
-        if excess <= 0. {
-            return y as f32;
-        }
-        (y.signum() * (1. - 0.25 / (1. + 4. * excess))) as f32
-    }
-}
-struct Input {
-    id: String,
-    boost: MicGain,
-    reader: AudioCaptureClient,
-    client: AudioClient,
-    samples: VecDeque<f32>,
-    raw: Vec<u8>,
-    gain: f32,
-}
-impl Input {
-    fn open(id: &str, direction: Direction, volume: u16) -> Res<Self> {
-        let e = DeviceEnumerator::new()?;
-        let d = if id.is_empty() {
-            e.get_default_device(direction)?
-        } else {
-            e.get_device(id)?
-        };
-        if d.get_direction() != direction {
-            return Err("Invalid audio endpoint".into());
-        }
-        let mut client = d.get_iaudioclient()?;
-        let fmt = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
-        client.initialize_client(
-            &fmt,
-            Direction::Capture,
-            StreamMode::PollingShared {
-                autoconvert: true,
-                buffer_duration_hns: 1_000_000,
-            },
-            None,
-        )?;
-        let reader = client.get_audiocaptureclient()?;
-        let raw = vec![0; client.get_buffer_size()? as usize * 8];
-        client.start_stream()?;
-        Ok(Self {
-            id: d.get_id()?,
-            boost: MicGain::new(0.),
-            client,
-            reader,
-            gain: volume as f32 / 100.,
-            raw,
-            samples: VecDeque::with_capacity(12000),
-        })
-    }
-    fn poll(&mut self) -> Res<()> {
-        while self.reader.get_next_packet_size()?.unwrap_or(0) > 0 {
-            let (n, meta) = self.reader.read_from_device(&mut self.raw)?;
-            if n == 0 {
-                break;
-            }
-            if meta.flags.silent {
-                self.samples.resize(self.samples.len() + n as usize * 2, 0.)
-            } else {
-                self.samples.extend(
-                    self.raw[..n as usize * 8]
-                        .chunks_exact(4)
-                        .map(|p| f32::from_le_bytes(p.try_into().unwrap())),
-                )
-            }
-        }
-        let excess = self.samples.len().saturating_sub(9600);
-        self.samples.drain(..excess);
-        Ok(())
-    }
-}
-impl Drop for Input {
-    fn drop(&mut self) {
-        let _ = self.client.stop_stream();
-    }
-}
+    type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn mix_into(dst: &mut [f32], samples: &mut VecDeque<f32>, gain: f32, boost: MicGain) {
-    for value in dst {
-        let Some(sample) = samples.pop_front() else {
-            break;
+    fn pactl() -> Vec<Value> {
+        let Ok(out) = Command::new("pactl")
+            .args(["-f", "json", "list", "sinks"])
+            .output()
+        else {
+            return vec![];
         };
-        *value += boost.sample(sample) * gain;
+        let _ = out;
+        vec![]
     }
-}
-// Drive both endpoints from the same clock, including when a silent loopback device sends no packets.
-pub fn stream(
-    mut pipe: impl Write,
-    cfg: &Options,
-    alive: &std::sync::atomic::AtomicBool,
-    levels: impl Fn() -> (bool, u16, bool, u16),
-    mic_extra: impl Fn(&str) -> f32,
-) -> Res<()> {
-    let _com = Com::open()?;
-    let mut inputs: [Option<Input>; 2] = [None, None];
-    let start = Instant::now();
-    let mut count = 0u64;
-    let mut out = [0u8; 7680];
-    while alive.load(std::sync::atomic::Ordering::Relaxed) {
-        let (system, output, mic, voice) = levels();
-        for (index, on, gain, device, direction) in [
-            (0, system, output, &cfg.output_device, Direction::Render),
-            (1, mic, voice, &cfg.mic_device, Direction::Capture),
-        ] {
-            if !on {
-                inputs[index] = None;
+    fn list(kind: &str) -> Vec<Value> {
+        Command::new("pactl")
+            .args(["-f", "json", "list", kind])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+    /// (device id, human name, is_microphone)
+    pub fn devices() -> Vec<(String, String, bool)> {
+        let mut list_out = Vec::new();
+        for s in list("sinks") {
+            let (Some(name), Some(desc)) = (s["name"].as_str(), s["description"].as_str()) else {
+                continue;
+            };
+            list_out.push((name.to_owned(), desc.to_owned(), false));
+        }
+        for s in list("sources") {
+            let (Some(name), Some(desc)) = (s["name"].as_str(), s["description"].as_str()) else {
+                continue;
+            };
+            if name.ends_with(".monitor") || desc.starts_with("Monitor of ") {
                 continue;
             }
-            if inputs[index].is_none() {
-                inputs[index] = Some(Input::open(device, direction, gain)?);
-            }
-            if let Some(input) = &mut inputs[index] {
-                input.gain = gain as f32 / 100.;
-                if direction == Direction::Capture {
-                    input.boost = MicGain::new(mic_extra(&input.id));
+            list_out.push((name.to_owned(), desc.to_owned(), true));
+        }
+        list_out
+    }
+    fn monitor_source(id: &str) -> String {
+        if id.is_empty() {
+            return "@DEFAULT_MONITOR@".into();
+        }
+        if id.ends_with(".monitor") {
+            return id.into();
+        }
+        for s in list("sinks") {
+            if s["name"].as_str() == Some(id) {
+                if let Some(m) = s["monitor_source"].as_str() {
+                    return m.into();
                 }
-                input.poll()?;
             }
         }
-        let ticks = start.elapsed().as_millis() as u64 / 20;
-        while count < ticks {
-            let mut mixed = [0f32; 1920];
-            for i in inputs.iter_mut().flatten() {
-                mix_into(&mut mixed, &mut i.samples, i.gain, i.boost);
+        format!("{id}.monitor")
+    }
+    fn source_id(id: &str) -> String {
+        if id.is_empty() {
+            "@DEFAULT_SOURCE@".into()
+        } else {
+            id.into()
+        }
+    }
+
+    // The quietest nonzero f32 sample is already above full scale after
+    // 920 dB. Bound the exponent, preserving silence even at huge settings.
+    #[derive(Clone, Copy)]
+    pub struct MicGain(f64);
+    impl MicGain {
+        pub fn new(db: f32) -> Self {
+            let db = if db.is_finite() {
+                db.clamp(0., 920.)
+            } else {
+                0.
+            };
+            Self(10_f64.powf(f64::from(db) / 20.))
+        }
+        pub fn sample(self, x: f32) -> f32 {
+            if !x.is_finite() {
+                return 0.;
             }
-            for (dst, s) in out.chunks_exact_mut(4).zip(mixed) {
-                dst.copy_from_slice(&s.clamp(-1., 1.).to_le_bytes())
+            if self.0 == 1. {
+                return x;
             }
-            // FFmpeg may close stdin first when the display changes. Let the supervisor read its diagnostic.
-            if let Err(e) = pipe.write_all(&out) {
-                if e.kind() == std::io::ErrorKind::BrokenPipe
-                    || matches!(e.raw_os_error(), Some(232 | 233))
+            let y = f64::from(x) * self.0;
+            // A soft knee limits the boosted mic before adding any system sound
+            // or scaling by the independent listening volume.
+            let excess = y.abs() - 0.75;
+            if excess <= 0. {
+                return y as f32;
+            }
+            (y.signum() * (1. - 0.25 / (1. + 4. * excess))) as f32
+        }
+    }
+
+    struct Reader {
+        id: String,
+        child: Child,
+        buf: Arc<Mutex<VecDeque<f32>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl Reader {
+        fn open(id: String, device: String) -> Res<Self> {
+            let mut child = Command::new("pw-cat")
+                .args([
+                    "--record", "--raw", "--format", "f32", "--rate", "48000", "--channels", "2",
+                    "--target",
+                ])
+                .arg(&device)
+                .arg("-")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut stdout = child.stdout.take().ok_or("pw-cat stdout")?;
+            let buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(96000)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let b = buf.clone();
+            let s = stop.clone();
+            let handle = thread::spawn(move || {
+                let mut raw = [0u8; 1920 * 4];
+                while !s.load(Ordering::Relaxed) {
+                    let n = match stdout.read(&mut raw) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if n % 4 != 0 {
+                        continue;
+                    }
+                    let mut q = b.lock().unwrap();
+                    for chunk in raw[..n].chunks_exact(4) {
+                        q.push_back(f32::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    let excess = q.len().saturating_sub(96000);
+                    q.drain(..excess);
+                }
+            });
+            Ok(Self {
+                id,
+                child,
+                buf,
+                stop,
+                handle: Some(handle),
+            })
+        }
+        fn pop_into(&self, dst: &mut [f32]) -> usize {
+            let mut q = self.buf.lock().unwrap();
+            let mut n = 0;
+            for slot in dst.iter_mut() {
+                if let Some(v) = q.pop_front() {
+                    *slot = v;
+                    n += 1;
+                } else {
+                    *slot = 0.;
+                }
+            }
+            n
+        }
+    }
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn mix_into(dst: &mut [f32], samples: &mut VecDeque<f32>, gain: f32, boost: MicGain) {
+        for value in dst {
+            let Some(sample) = samples.pop_front() else {
+                break;
+            };
+            *value += boost.sample(sample) * gain;
+        }
+    }
+
+    /// Mix system loopback and microphone as stereo float PCM at 48 kHz.
+    pub fn stream(
+        mut pipe: impl Write,
+        cfg: &Options,
+        alive: &AtomicBool,
+        levels: impl Fn() -> (bool, u16, bool, u16),
+        mic_extra: impl Fn(&str) -> f32,
+    ) -> Res<()> {
+        let start = Instant::now();
+        let mut sources: [Option<Reader>; 2] = [None, None];
+        let mut out = [0u8; 7680];
+        let mut count = 0u64;
+        while alive.load(Ordering::Relaxed) {
+            let (system, output, mic, voice) = levels();
+            let wanted = [
+                (0, system, &cfg.output_device),
+                (1, mic, &cfg.mic_device),
+            ];
+            for (index, on, device) in wanted {
+                let device = if index == 0 {
+                    monitor_source(device)
+                } else {
+                    source_id(device)
+                };
+                if !on {
+                    sources[index] = None;
+                    continue;
+                }
+                if sources[index]
+                    .as_ref()
+                    .is_none_or(|r| r.id != device)
                 {
-                    return Ok(());
+                    sources[index] = Some(Reader::open(device, match index {
+                        0 => monitor_source(&cfg.output_device),
+                        _ => source_id(&cfg.mic_device),
+                    })?);
                 }
-                return Err(e.into());
             }
-            count += 1;
-        }
-        thread::sleep(
-            (start + Duration::from_millis((count + 1) * 20))
-                .saturating_duration_since(Instant::now()),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mixes_voice_with_system_and_mutes_independently() {
-        let mut frame = [0.; 4];
-        super::mix_into(
-            &mut frame,
-            &mut [0.5, -0.5, 0.2, 0.2].into(),
-            0.5,
-            super::MicGain::new(0.),
-        );
-        super::mix_into(
-            &mut frame,
-            &mut [0.25, 0.25].into(),
-            1.,
-            super::MicGain::new(0.),
-        );
-        super::mix_into(
-            &mut frame,
-            &mut [1., 1., 1., 1.].into(),
-            0.,
-            super::MicGain::new(0.),
-        );
-        assert_eq!(frame, [0.5, 0., 0.1, 0.1]);
-    }
-    #[test]
-    #[ignore = "requires a Windows playback endpoint"]
-    fn open_loopback_without_reading() {
-        let _com = super::Com::open().unwrap();
-        let _device = super::Input::open("", wasapi::Direction::Render, 100).unwrap();
-    }
-}
-
-// Stereo PCM16 blocks for a paired phone, independent of the recorder.
-pub fn speaker(alive: &std::sync::atomic::AtomicBool, mut send: impl FnMut(&[u8])) -> Res<()> {
-    let _com = Com::open()?;
-    let mut device = Input::open("", Direction::Render, 100)?;
-    let mut bytes = Vec::with_capacity(7680);
-    while alive.load(std::sync::atomic::Ordering::SeqCst) {
-        device.poll()?;
-        while device.samples.len() >= 3840 {
-            bytes.clear();
-            for sample in device.samples.drain(..3840) {
-                bytes.extend(((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+            let ticks = start.elapsed().as_millis() as u64 / 20;
+            while count < ticks {
+                let mut mixed = [0f32; 1920];
+                if let Some(r) = &sources[0] {
+                    let mut tmp = [0f32; 1920];
+                    r.pop_into(&mut tmp);
+                    let gain = output as f32 / 100.;
+                    for (dst, s) in mixed.iter_mut().zip(tmp) {
+                        *dst += s * gain;
+                    }
+                }
+                if let Some(r) = &sources[1] {
+                    let mut tmp = [0f32; 1920];
+                    r.pop_into(&mut tmp);
+                    let gain = voice as f32 / 100.;
+                    let boost = MicGain::new(mic_extra(&r.id));
+                    for (dst, s) in mixed.iter_mut().zip(tmp) {
+                        *dst += boost.sample(s) * gain;
+                    }
+                }
+                for (dst, s) in out.chunks_exact_mut(4).zip(mixed) {
+                    dst.copy_from_slice(&s.clamp(-1., 1.).to_le_bytes())
+                }
+                if let Err(e) = pipe.write_all(&out) {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
+                count += 1;
             }
-            send(&bytes);
+            thread::sleep(
+                (start + Duration::from_millis((count + 1) * 20))
+                    .saturating_duration_since(Instant::now()),
+            );
         }
-        thread::sleep(Duration::from_millis(8));
+        Ok(())
     }
-    Ok(())
-}
 
-// Interleaved stereo f32 at 48 kHz from one microphone until `alive` turns false.
-pub fn microphone(
-    id: &str,
-    alive: &std::sync::atomic::AtomicBool,
-    mut each: impl FnMut(&mut VecDeque<f32>),
-) -> Res<()> {
-    let _com = Com::open()?;
-    let mut device = Input::open(id, Direction::Capture, 100)?;
-    while alive.load(std::sync::atomic::Ordering::Relaxed) {
-        device.poll()?;
-        each(&mut device.samples);
-        thread::sleep(Duration::from_millis(10));
+    // Stereo PCM16 blocks for a paired phone, independent of the recorder.
+    pub fn speaker(alive: &AtomicBool, mut send: impl FnMut(&[u8])) -> Res<()> {
+        let mut device = Reader::open(
+            "@DEFAULT_MONITOR@".into(),
+            monitor_source(""),
+        )?;
+        let mut samples = VecDeque::<f32>::with_capacity(9600);
+        let mut bytes = Vec::with_capacity(7680);
+        while alive.load(Ordering::SeqCst) {
+            let mut tmp = [0f32; 960];
+            device.pop_into(&mut tmp);
+            samples.extend(tmp);
+            while samples.len() >= 3840 {
+                bytes.clear();
+                for sample in samples.drain(..3840) {
+                    bytes.extend(((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+                }
+                send(&bytes);
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        Ok(())
     }
-    Ok(())
+
+    // Interleaved stereo f32 at 48 kHz from one microphone until `alive` turns false.
+    pub fn microphone(
+        id: &str,
+        alive: &AtomicBool,
+        mut each: impl FnMut(&mut VecDeque<f32>),
+    ) -> Res<()> {
+        let src = source_id(id);
+        let device = Reader::open(src.clone(), src)?;
+        let mut q = VecDeque::<f32>::with_capacity(9600);
+        while alive.load(Ordering::Relaxed) {
+            let mut tmp = [0f32; 960];
+            device.pop_into(&mut tmp);
+            q.extend(tmp);
+            let excess = q.len().saturating_sub(48000);
+            q.drain(..excess);
+            each(&mut q);
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn mixes_voice_with_system_and_mutes_independently() {
+            let mut frame = [0.; 4];
+            super::mix_into(
+                &mut frame,
+                &mut [0.5, -0.5, 0.2, 0.2].into(),
+                0.5,
+                super::MicGain::new(0.),
+            );
+            super::mix_into(
+                &mut frame,
+                &mut [0.25, 0.25].into(),
+                1.,
+                super::MicGain::new(0.),
+            );
+            super::mix_into(
+                &mut frame,
+                &mut [1., 1., 1., 1.].into(),
+                0.,
+                super::MicGain::new(0.),
+            );
+            assert_eq!(frame, [0.5, 0., 0.1, 0.1]);
+        }
+    }
 }
+#[cfg(not(windows))]
+pub use linux::*;

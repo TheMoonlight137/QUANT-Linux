@@ -6,10 +6,12 @@ use super::*;
 use controls::{hint, number, place, tabs};
 use layout::*;
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,7 +103,8 @@ impl Panel {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-/// GDI device names of the attached monitors with a readable label.
+/// Device names of the attached monitors with a readable label.
+#[cfg(windows)]
 pub fn monitors() -> Vec<(String, String)> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, p: isize) -> i32 {
         unsafe {
@@ -132,6 +135,38 @@ pub fn monitors() -> Vec<(String, String)> {
             &mut list as *mut _ as isize,
         )
     };
+    list.sort();
+    list.into_iter()
+        .enumerate()
+        .map(|(i, (dev, size))| (dev, format!("Monitor {} · {size}", i + 1)))
+        .collect()
+}
+#[cfg(not(windows))]
+pub fn monitors() -> Vec<(String, String)> {
+    let mut list: Vec<(String, String)> = Vec::new();
+    if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output()
+        && out.status.success()
+        && let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
+    {
+        for m in items {
+            let (Some(name), Some(w), Some(h)) = (
+                m["name"].as_str(),
+                m["width"].as_i64(),
+                m["height"].as_i64(),
+            ) else {
+                continue;
+            };
+            list.push((name.to_owned(), format!("{w}×{h}")));
+        }
+    }
+    if list.is_empty() {
+        for (i, r) in super::monitors().iter().enumerate() {
+            list.push((
+                format!("\\.\\DISPLAY{i}"),
+                format!("{}×{}", r.right - r.left, r.bottom - r.top),
+            ));
+        }
+    }
     list.sort();
     list.into_iter()
         .enumerate()
@@ -225,6 +260,7 @@ fn edit_channels(c: &mut Color, selected: usize, value: Channel) {
         }
     }
 }
+#[cfg(windows)]
 fn with_dc<T>(device: &str, f: impl FnOnce(HDC) -> T) -> Option<T> {
     let name = wide(device);
     unsafe {
@@ -242,6 +278,7 @@ fn with_dc<T>(device: &str, f: impl FnOnce(HDC) -> T) -> Option<T> {
         Some(out)
     }
 }
+#[cfg(windows)]
 fn read_ramp(device: &str) -> Option<[u16; 768]> {
     with_dc(device, |dc| {
         let mut r = [0u16; 768];
@@ -249,6 +286,7 @@ fn read_ramp(device: &str) -> Option<[u16; 768]> {
     })
     .flatten()
 }
+#[cfg(windows)]
 fn apply(device: &str, c: &Color) -> std::result::Result<(), String> {
     let single = monitors().len() == 1;
     let r = ramp(c);
@@ -285,7 +323,185 @@ fn apply(device: &str, c: &Color) -> std::result::Result<(), String> {
     Ok(())
 }
 
+
+#[cfg(not(windows))]
+mod xrandr_gamma {
+    use super::monitors;
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    #[repr(C)]
+    struct ScreenResources {
+        timestamp: c_ulong,
+        config_timestamp: c_ulong,
+        ncrtc: c_int,
+        crtcs: *mut c_ulong,
+        noutput: c_int,
+        outputs: *mut c_ulong,
+        nmode: c_int,
+        modes: *mut c_void,
+    }
+    #[repr(C)]
+    struct OutputInfo {
+        timestamp: c_ulong,
+        crtc: c_ulong,
+        name: *mut c_char,
+        name_len: c_int,
+        mm_width: c_ulong,
+        mm_height: c_ulong,
+        connection: c_int,
+        subpixel_order: c_int,
+        ncrtc: c_int,
+        crtcs: *mut c_ulong,
+        nclone: c_int,
+        clones: *mut c_ulong,
+        nmode: c_int,
+        npreferred: c_int,
+        modes: *mut c_ulong,
+    }
+    #[repr(C)]
+    struct CrtcGamma {
+        size: c_int,
+        red: *mut u16,
+        green: *mut u16,
+        blue: *mut u16,
+    }
+    #[link(name = "X11")]
+    unsafe extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut c_void;
+        fn XCloseDisplay(dpy: *mut c_void) -> c_int;
+        fn XDefaultRootWindow(dpy: *mut c_void) -> c_ulong;
+        fn XFree(data: *mut c_void);
+    }
+    #[link(name = "Xrandr")]
+    unsafe extern "C" {
+        fn XRRGetScreenResources(dpy: *mut c_void, window: c_ulong) -> *mut ScreenResources;
+        fn XRRFreeScreenResources(res: *mut ScreenResources);
+        fn XRRGetOutputInfo(dpy: *mut c_void, res: *mut ScreenResources, output: c_ulong) -> *mut OutputInfo;
+        fn XRRFreeOutputInfo(info: *mut OutputInfo);
+        fn XRRGetCrtcGammaSize(dpy: *mut c_void, crtc: c_ulong) -> c_int;
+        fn XRRGetCrtcGamma(dpy: *mut c_void, crtc: c_ulong) -> *mut CrtcGamma;
+        fn XRRSetCrtcGamma(dpy: *mut c_void, crtc: c_ulong, gamma: *mut CrtcGamma);
+        fn XRRFreeGamma(gamma: *mut CrtcGamma);
+    }
+    struct Display(*mut c_void);
+    impl Drop for Display {
+        fn drop(&mut self) {
+            unsafe { XCloseDisplay(self.0) };
+        }
+    }
+    fn open() -> Option<Display> {
+        let dpy = unsafe { XOpenDisplay(std::ptr::null()) };
+        (!dpy.is_null()).then_some(Display(dpy))
+    }
+    fn crtc_for(dpy: *mut c_void, device: &str) -> Option<c_ulong> {
+        unsafe {
+            let root = XDefaultRootWindow(dpy);
+            let res = XRRGetScreenResources(dpy, root);
+            if res.is_null() {
+                return None;
+            }
+            let mut found = None;
+            for i in 0..(*res).noutput {
+                let output = *(*res).outputs.offset(i as isize);
+                let info = XRRGetOutputInfo(dpy, res, output);
+                if info.is_null() {
+                    continue;
+                }
+                if (*info).name_len > 0 && !(*info).name.is_null() {
+                    let bytes = std::slice::from_raw_parts(
+                        (*info).name as *const u8,
+                        (*info).name_len as usize,
+                    );
+                    if bytes == device.as_bytes() && (*info).crtc != 0 {
+                        found = Some((*info).crtc);
+                    }
+                }
+                XRRFreeOutputInfo(info);
+                if found.is_some() {
+                    break;
+                }
+            }
+            XRRFreeScreenResources(res);
+            found
+        }
+    }
+    pub fn read(device: &str) -> Option<[u16; 768]> {
+        let d = open()?;
+        let crtc = crtc_for(d.0, device)?;
+        unsafe {
+            let size = XRRGetCrtcGammaSize(d.0, crtc);
+            if !(1..=256).contains(&size) {
+                return None;
+            }
+            let gamma = XRRGetCrtcGamma(d.0, crtc);
+            if gamma.is_null() {
+                return None;
+            }
+            let mut out = [0u16; 768];
+            for ch in 0..3 {
+                let src = [(*gamma).red, (*gamma).green, (*gamma).blue][ch];
+                if src.is_null() {
+                    XRRFreeGamma(gamma);
+                    return None;
+                }
+                for i in 0..size as usize {
+                    let v = *src.add(i);
+                    // Stretch a smaller ramp over the 256-entry layout.
+                    let idx = i * 256 / size as usize;
+                    let next = (i + 1) * 256 / size as usize;
+                    for k in idx..next.min(256) {
+                        out[ch * 256 + k] = v;
+                    }
+                }
+            }
+            XRRFreeGamma(gamma);
+            Some(out)
+        }
+    }
+    pub fn set(device: &str, ramp: &[u16; 768]) -> bool {
+        let Some(d) = open() else { return false };
+        let Some(crtc) = crtc_for(d.0, device) else { return false };
+        unsafe {
+            let size = XRRGetCrtcGammaSize(d.0, crtc);
+            if !(1..=256).contains(&size) {
+                return false;
+            }
+            let gamma = XRRGetCrtcGamma(d.0, crtc);
+            if gamma.is_null() {
+                return false;
+            }
+            (*gamma).size = size;
+            for ch in 0..3 {
+                let dst = [(*gamma).red, (*gamma).green, (*gamma).blue][ch];
+                if dst.is_null() {
+                    XRRFreeGamma(gamma);
+                    return false;
+                }
+                for i in 0..size as usize {
+                    *dst.add(i) = ramp[ch * 256 + i * 256 / size as usize];
+                }
+            }
+            XRRSetCrtcGamma(d.0, crtc, gamma);
+            XRRFreeGamma(gamma);
+            read(device).is_some()
+        }
+    }
+    pub fn _unused(_: &[String]) { let _ = monitors(); unsafe { let _ = XFree(std::ptr::null_mut()); } }
+}
+#[cfg(not(windows))]
+fn read_ramp(device: &str) -> Option<[u16; 768]> {
+    xrandr_gamma::read(device)
+}
+#[cfg(not(windows))]
+fn apply(device: &str, c: &Color) -> std::result::Result<(), String> {
+    let r = ramp(c);
+    if xrandr_gamma::set(device, &r) {
+        Ok(())
+    } else {
+        Err("monitor".into())
+    }
+}
 // The fallback is a linear fit to the same curves used by GDI.
+#[cfg(windows)]
 mod mag {
     use std::sync::Mutex;
     #[link(name = "magnification")]
@@ -339,6 +555,26 @@ mod mag {
     }
     pub fn get() -> Option<[f32; 25]> {
         call(None)
+    }
+}
+#[cfg(not(windows))]
+mod mag {
+    use std::sync::Mutex;
+    pub const IDENTITY: [f32; 25] = {
+        let mut m = [0.; 25];
+        let mut i = 0;
+        while i < 5 {
+            m[i * 6] = 1.;
+            i += 1;
+        }
+        m
+    };
+    pub static OWNER: Mutex<Option<String>> = Mutex::new(None);
+    pub fn set(_m: &[f32; 25]) -> bool {
+        false
+    }
+    pub fn get() -> Option<[f32; 25]> {
+        None
     }
 }
 fn saturation_matrix(amount: i32) -> [f32; 25] {
@@ -405,6 +641,7 @@ fn shown(device: &str, c: &Color) -> bool {
         }
     }
 }
+#[cfg(windows)]
 mod nv {
     // Digital vibrance through the NVIDIA driver interface, as the NVIDIA
     // Control Panel does. The functions are looked up by their interface ids.
@@ -502,6 +739,18 @@ mod nv {
     }
 }
 
+#[cfg(not(windows))]
+mod nv {
+    pub fn available(_device: &str) -> bool {
+        false
+    }
+    pub fn get(_device: &str) -> Option<i32> {
+        None
+    }
+    pub fn set(_device: &str, _percent: i32) -> bool {
+        false
+    }
+}
 // Colours QUANT keeps applied, shared with the watcher thread.
 static ACTIVE: Mutex<BTreeMap<String, Color>> = Mutex::new(BTreeMap::new());
 /// Applies the saved colours and keeps them: a game or the lock screen may
@@ -552,6 +801,7 @@ fn commit(device: &str, before: &Color, c: &Color) -> std::result::Result<(), St
     Ok(())
 }
 /// Asks for administrator rights once to let Windows accept the full ramp range.
+#[cfg(windows)]
 fn allow_full_range() {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let args = wide(
@@ -568,6 +818,9 @@ fn allow_full_range() {
         );
     }
 }
+
+#[cfg(not(windows))]
+fn allow_full_range() {}
 
 fn swatches(ui: &mut Ui) {
     // Reference patches are drawn once, without applying the screen transform twice.
@@ -1095,6 +1348,7 @@ mod tests {
         assert!(lift[20] > 0. && lift[22] > 0. && lift[21].abs() < 1e-5);
         assert!([6, 18, 24].iter().all(|i| (lift[*i] - 1.).abs() < 1e-5) && lift[12] < 1.);
     }
+    #[cfg(windows)]
     #[test]
     #[ignore = "Briefly changes and restores the real monitor colours"]
     fn live_ramp_and_vibrance() {

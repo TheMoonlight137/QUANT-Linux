@@ -3,7 +3,7 @@ mod graph;
 mod picker;
 use layout::{green, LINE, MUTED, RED, TEXT, tr};
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, os::windows::process::CommandExt, process::Command};
+use std::{collections::VecDeque, process::Command};
 
 const ASSETS: [(&str, &str); 2] = [
     (
@@ -40,7 +40,6 @@ fn prepare() -> Result<()> {
         let ok = Command::new(sys.join(exe))
             .args(args)
             .current_dir(tmp.path())
-            .creation_flags(0x08000000)
             .status()
             .map_err(err)?;
         if !ok.success() {
@@ -104,6 +103,7 @@ impl Drop for Session {
 
 // Reverify and copy the exact bytes into a fresh administrator-only location.
 // Never load a DLL in-place from the user-writable download cache.
+#[cfg(windows)]
 pub fn worker() -> i32 {
     use windows::Win32::{
         System::Com::CoTaskMemFree,
@@ -149,6 +149,35 @@ pub fn worker() -> i32 {
             wide(&dll.to_string_lossy()).as_ptr(),
         )
     }
+}
+
+#[cfg(not(windows))]
+pub fn worker() -> i32 {
+    // Traffic shaping with WinDivert is Windows only.
+    1
+}
+
+// Linux placeholder symbols so the unmodified panel links. The Windows driver
+// implements packet redirection; on Linux the limiter reports unavailable.
+#[cfg(not(windows))]
+mod native_stub {
+    use super::*;
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_start(_key: *const u16, _image: *const u16, _rate: i64, _pid: u32, _created: u64) -> usize { 0 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_birth(_pid: u32) -> u64 { 0 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_poll(_session: usize, _rate: i64, _bytes: *mut i64) -> i32 { -1 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_stop(_session: usize) {}
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_worker(_key: *const u16, _path: *const u16) -> i32 { 1 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_adapters(_out: *mut std::ffi::c_void, _capacity: u32) -> i32 { 0 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_rates(_session: usize, _out: *mut std::ffi::c_void, _capacity: u32) -> i32 { 0 }
+    #[unsafe(no_mangle)]
+    extern "C" fn ql_test_wait(_bytes: u32, _rate: i64) {}
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -432,6 +461,7 @@ mod tests {
         assert_eq!(s.kbps as f64 / s.divisor(), 3.125);
         assert_eq!(s.rate(), 3_125_000);
     }
+    #[cfg(windows)]
     #[test]
     fn paced_download() {
         use std::{

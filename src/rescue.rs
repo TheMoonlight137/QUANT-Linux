@@ -2,10 +2,7 @@ use super::*;
 use eframe::egui;
 use layout::{action_cell, choose, primary, tr};
 use quant::workshop::{Scan, duplicates};
-use windows_sys::Win32::{
-    Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
-    UI::Shell::ShellExecuteW,
-};
+
 #[derive(Default)]
 pub struct Files {
     root: Option<PathBuf>,
@@ -15,21 +12,63 @@ pub struct Files {
     destination: String,
     filter: String,
 }
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn shell(target: &str, args: &str) -> bool {
-    let status = unsafe {
-        ShellExecuteW(
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let status = ShellExecuteW(
             std::ptr::null_mut(),
             wide("open").as_ptr(),
             wide(target).as_ptr(),
             wide(args).as_ptr(),
             std::ptr::null(),
             1,
-        )
-    };
-    status as isize > 32
+        );
+        return status as isize > 32;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        let target = if target == "shell:RecycleBinFolder" {
+            "trash:///"
+        } else if target.starts_with("shell:") {
+            return false;
+        } else {
+            target
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+/// Mounted writable filesystems offered to the recovery tool.
+#[cfg(not(windows))]
+fn linux_drives() -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else { return vec![] };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(dev), Some(point), Some(kind)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if !dev.starts_with('/') || matches!(kind, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "devpts" | "cgroup2" | "overlay" | "squashfs" | "fuse.portal" | "autofs") {
+            continue;
+        }
+        if point == "/" || point.starts_with("/media") || point.starts_with("/mnt") || point.starts_with("/run/media") || point.starts_with("/home") {
+            if !out.iter().any(|(p, _)| p == point) {
+                out.push((point.to_owned(), format!("{point} ({kind})")));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(("/".into(), "/ (root)".into()));
+    }
+    out
 }
 fn arguments(src: &str, dst: &str, filter: &str) -> Option<String> {
     let drive = |v: &str| matches!(v.as_bytes(), [b'A'..=b'Z', b':']);
@@ -54,18 +93,24 @@ impl App {
     pub fn restore_ui(&mut self, ui: &mut Ui) {
         let en = self.p.en;
         let s = &mut self.rescue;
-        let mask = unsafe { GetLogicalDrives() };
-        let drives: Vec<_> = (0..26)
-            .filter(|i| mask & (1 << i) != 0)
-            .map(|i| format!("{}:", (b'A' + i) as char))
-            .filter(|v| {
-                matches!(
-                    unsafe { GetDriveTypeW(wide(&format!("{v}\\")).as_ptr()) },
-                    2 | 3
-                )
-            })
-            .map(|d| (d.clone(), d))
-            .collect();
+        #[cfg(windows)]
+        let drives: Vec<_> = {
+            use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+            let mask = unsafe { GetLogicalDrives() };
+            (0..26)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| format!("{}:", (b'A' + i) as char))
+                .filter(|v| {
+                    matches!(
+                        unsafe { GetDriveTypeW(wide(&format!("{v}\\")).as_ptr()) },
+                        2 | 3
+                    )
+                })
+                .map(|d| (d.clone(), d))
+                .collect()
+        };
+        #[cfg(not(windows))]
+        let drives = linux_drives();
         if !drives.iter().any(|(v, _)| v == &s.source) {
             s.source = drives.first().map(|d| d.0.clone()).unwrap_or_default()
         }
@@ -118,8 +163,11 @@ impl App {
             &mut s.filter,
             &filters,
         );
+        #[cfg(windows)]
         let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join("Microsoft/WindowsApps/winfr.exe");
+        #[cfg(not(windows))]
+        let alias = PathBuf::from("/usr/bin/winfr");
         let installed = fs::symlink_metadata(&alias).is_ok();
         if !installed {
             ui.label(tr(en,"Je potřeba Windows File Recovery. Instalace na zdrojový disk může přepsat data.","Windows File Recovery is required. Installing it on the source drive may overwrite data."));

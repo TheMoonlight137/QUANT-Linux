@@ -489,6 +489,7 @@ mod tests {
         assert_eq!(by_app[0].speed, 2105000);
         assert_eq!(by_app[0].count, 3);
     }
+    #[cfg(windows)]
     #[test]
     fn current_instance() {
         let pid = std::process::id();

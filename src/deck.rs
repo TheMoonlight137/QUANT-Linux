@@ -278,15 +278,39 @@ impl Editor {
     }
 }
 fn foreground() -> String {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-    capture::image(pid)
-        .and_then(|path| {
-            Path::new(&path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into())
-        })
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+        return capture::image(pid)
+            .and_then(|path| {
+                Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into())
+            })
+            .unwrap_or_default();
+    }
+    #[cfg(not(windows))]
+    {
+        let title = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .and_then(|v| {
+                v["class"]
+                    .as_str()
+                    .or_else(|| v["initialClass"].as_str())
+                    .map(|s| s.to_owned())
+            })
+            .unwrap_or_default();
+        if !title.is_empty() && title != "quant" && title != "QUANT" {
+            title
+        } else {
+            String::new()
+        }
+    }
 }
 impl Config {
     fn current(&self, exe: &str) -> usize {
@@ -409,6 +433,7 @@ fn deck_only_resolves_local_keys_in_current_profile() {
     assert_eq!(c.key(&req, "x.exe").unwrap().action, "clip");
     assert!(c.key(&req, "GAME.exe").is_none());
     assert!(c.key(&json!({"page":0,"slot":500}), "x.exe").is_none());
+    #[cfg(windows)]
     assert!(
         !c.snapshot(&headless::mock().a, true, "x.exe", "")
             .to_string()

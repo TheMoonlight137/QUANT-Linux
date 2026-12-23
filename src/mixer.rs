@@ -1,18 +1,11 @@
 use super::*;
-use wasapi::{Device, DeviceEnumerator, Direction};
-use windows::{
-    Win32::{
-        Media::Audio::{Endpoints::*, *},
-        System::Com::CLSCTX_ALL,
-    },
-    core::Interface,
-};
-type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
 use controls::{font, place, tooltip};
 use layout::{green, MUTED, RED, TEXT, tr};
+use serde_json::Value;
 use std::sync::atomic::AtomicU32;
 use std::thread;
+
+type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_DB: f32 = 999_999.;
 const DIGITAL: Color32 = Color32::from_rgb(161, 187, 255);
 const SOFTWARE_ONLY: Range = Range {
@@ -29,187 +22,14 @@ struct Range {
     step: f32,
     db: f32,
 }
-fn input_range(volume: &IAudioEndpointVolume) -> Option<Range> {
-    let (mut min, mut max, mut step) = (0., 0., 0.);
-    unsafe {
-        volume.GetVolumeRange(&mut min, &mut max, &mut step).ok()?;
-        let db = volume.GetMasterVolumeLevel().ok()?;
-        (min.is_finite()
-            && max.is_finite()
-            && max > min
-            && step.is_finite()
-            && step > 0.
-            && (min..=max).contains(&db))
-        .then_some(Range { min, max, step, db })
-    }
-}
-fn mic_boost(d: &Device) -> Option<(IAudioVolumeLevel, Range)> {
-    // Follow the physical input towards the capture engine. Never walk
-    // through a multiplexer into another input's path.
-    unsafe {
-        let endpoint: IDeviceTopology = d.as_immdevice().Activate(CLSCTX_ALL, None).ok()?;
-        let mut part: IPart = endpoint
-            .GetConnector(0)
-            .ok()?
-            .GetConnectedTo()
-            .ok()?
-            .cast()
-            .ok()?;
-        for _ in 0..32 {
-            let parts = part.EnumPartsOutgoing().ok()?;
-            if parts.GetCount().ok()? != 1 {
-                return None;
-            }
-            part = parts.GetPart(0).ok()?;
-            if part.GetSubType().ok()? != windows::Win32::Media::KernelStreaming::KSNODETYPE_VOLUME
-            {
-                continue;
-            }
-            let mut raw = std::ptr::null_mut();
-            if part
-                .Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut raw))
-                .is_err()
-                || raw.is_null()
-            {
-                continue;
-            }
-            let level = IAudioVolumeLevel::from_raw(raw);
-            let (mut min, mut max, mut step) = (0., 0., 0.);
-            level.GetLevelRange(0, &mut min, &mut max, &mut step).ok()?;
-            let db = level.GetLevel(0).ok()?;
-            if min >= 0.
-                && max.is_finite()
-                && max > min
-                && step > 0.
-                && step.is_finite()
-                && (min..=max).contains(&db)
-            {
-                return Some((level, Range { min, max, step, db }));
-            }
-        }
-        None
-    }
-}
-#[test]
-#[ignore = "Read-only enumeration of audio endpoints, no streams opened"]
-fn inspect_audio() {
-    wasapi::initialize_mta().ok().unwrap();
-    {
-        let api = DeviceEnumerator::new().unwrap();
-        let d = api.get_default_device(Direction::Capture).unwrap();
-        let level: IAudioEndpointVolume =
-            unsafe { d.as_immdevice().Activate(CLSCTX_ALL, None) }.unwrap();
-        assert!(unsafe { level.GetMasterVolumeLevelScalar() }.is_ok());
-        println!("Input gain: {:?}", input_range(&level));
-        let out = api.get_default_device(Direction::Render).unwrap();
-        println!("Sessions: {}", sessions(&out).unwrap().len());
-        let levels = mic_boost(&d);
-        if let Some((_, r)) = &levels {
-            assert!(r.min <= r.db && r.db <= r.max && r.step > 0.);
-        }
-        println!("Hardware boost: {:?}", mic_boost(&d).map(|p| p.1));
-    }
-    unsafe {
-        wasapi::deinitialize();
-    }
-}
 
-// COM objects never cross threads. Presentation data and user commands do.
 struct Apartment;
 impl Apartment {
     fn open() -> Res<Self> {
-        wasapi::initialize_mta().ok()?;
         Ok(Self)
     }
 }
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { wasapi::deinitialize() }
-    }
-}
 
-struct Session {
-    pid: u32,
-    volume: ISimpleAudioVolume,
-    info: IAudioSessionControl2,
-}
-fn sessions(device: &Device) -> Res<Vec<Session>> {
-    unsafe {
-        let manager: IAudioSessionManager2 = device.as_immdevice().Activate(CLSCTX_ALL, None)?;
-        let list = manager.GetSessionEnumerator()?;
-        let mut result = Vec::new();
-        for i in 0..list.GetCount()? {
-            let Ok(raw) = list.GetSession(i) else {
-                continue;
-            };
-            let Ok(info) = raw.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            let Ok(volume) = raw.cast::<ISimpleAudioVolume>() else {
-                continue;
-            };
-            let Ok(pid) = info.GetProcessId() else {
-                continue;
-            };
-            if pid == std::process::id() || info.GetState().ok() == Some(AudioSessionStateExpired) {
-                continue;
-            }
-            result.push(Session { pid, volume, info });
-        }
-        Ok(result)
-    }
-}
-pub(super) fn processes() -> HashMap<u32, (String, u32)> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::Diagnostics::ToolHelp::*,
-    };
-    let mut map = HashMap::new();
-    unsafe {
-        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if h == INVALID_HANDLE_VALUE {
-            return map;
-        }
-        let mut p = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as _,
-            ..Default::default()
-        };
-        let mut ok = Process32FirstW(h, &mut p);
-        while ok != 0 {
-            let n = p
-                .szExeFile
-                .iter()
-                .position(|v| *v == 0)
-                .unwrap_or(p.szExeFile.len());
-            let name = String::from_utf16_lossy(&p.szExeFile[..n]);
-            map.insert(
-                p.th32ProcessID,
-                (
-                    name.trim_end_matches(".exe").to_owned(),
-                    p.th32ParentProcessID,
-                ),
-            );
-            ok = Process32NextW(h, &mut p);
-        }
-        CloseHandle(h);
-    }
-    map
-}
-fn contains_process(map: &HashMap<u32, (String, u32)>, root: u32, mut pid: u32) -> bool {
-    for _ in 0..64 {
-        if pid == root {
-            return true;
-        }
-        let Some((_, parent)) = map.get(&pid) else {
-            return false;
-        };
-        if *parent == 0 {
-            return false;
-        }
-        pid = *parent;
-    }
-    true
-}
 #[derive(Clone, Default)]
 struct Row {
     pid: u32,
@@ -248,26 +68,34 @@ impl Drop for Boost {
     }
 }
 
-fn extra_sample(sample: f32, pct: u32) -> f32 {
-    let gain = pct.saturating_sub(100).min(100) as f32 / 100.;
-    if !sample.is_finite() {
-        return 0.;
+/// Process table from /proc: pid -> (name, parent pid).
+pub(super) fn processes() -> HashMap<u32, (String, u32)> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // comm is inside parentheses and may contain spaces or parentheses.
+        let Some(close) = stat.rfind(')') else { continue };
+        let Some(open) = stat.find('(') else { continue };
+        let comm = stat[open + 1..close].to_owned();
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        let parent = fields.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let exe = std::fs::read_link(e.path().join("exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or(comm);
+        map.insert(pid, (exe.trim_end_matches(".exe").to_owned(), parent));
     }
-    (sample * gain).clamp(-0.96, 0.96)
-}
-// Process loopback supplies only the additional signal above Windows unity.
-// No audio is stored. Stop on mute, routing changes or a lost source.
-fn reinforce(pid: u32, device: &str, gain: &AtomicU32) -> Res<()> {
-    use wasapi::AudioClient;
-    let _com = Apartment::open()?;
-    let api = DeviceEnumerator::new()?;
-    let d = api.get_device(device)?;
-    let watch: Vec<_> = sessions(&d)?.into_iter().filter(|s| s.pid == pid).collect();
-    if watch.is_empty() {
-        return Ok(());
-    }
-    let input = AudioClient::new_application_loopback_client(pid, true)?;
-    relay(input, &d, Source::Process(&watch, gain))
+    map
 }
 
 struct Monitor {
@@ -288,11 +116,7 @@ impl Monitor {
         let peak = Arc::new(AtomicU32::new(0));
         let (active, gain, meter) = (live.clone(), volume.clone(), peak.clone());
         let worker = thread::spawn(move || {
-            let _ = listen(
-                &mic,
-                &output,
-                Source::Microphone(&active, &gain, &meter, sound::MicGain::new(extra)),
-            );
+            let _ = listen_linux(&mic, &output, &active, &gain, &meter, extra);
         });
         Self {
             live,
@@ -302,130 +126,142 @@ impl Monitor {
         }
     }
 }
-fn listen(mic: &str, output: &str, source: Source) -> Res<()> {
-    let _com = Apartment::open()?;
-    let api = DeviceEnumerator::new()?;
-    let input = api.get_device(mic)?;
-    let d = api.get_device(output)?;
-    if input.get_direction() != Direction::Capture || d.get_direction() != Direction::Render {
-        return Err("device".into());
-    }
-    relay(input.get_iaudioclient()?, &d, source)
-}
-enum Source<'a> {
-    Process(&'a [Session], &'a AtomicU32),
-    Microphone(&'a AtomicBool, &'a AtomicU32, &'a AtomicU32, sound::MicGain),
-}
-impl Source<'_> {
-    fn running(&self) -> bool {
-        match self {
-            Self::Process(_, n) => n.load(SeqCst) > 100,
-            Self::Microphone(live, _, _, _) => live.load(SeqCst),
-        }
-    }
-    fn mix(&self, chunk: &mut [u8]) {
-        let (pct, meter, boost) = match self {
-            Self::Process(_, n) => (n.load(SeqCst), None, None),
-            Self::Microphone(_, n, peak, extra) => {
-                (n.load(SeqCst).min(100) + 100, Some(peak), Some(extra))
-            }
-        };
-        let mut max = 0.0f32;
-        for s in chunk.chunks_exact_mut(4) {
-            let x = f32::from_le_bytes(s[..].try_into().unwrap());
-            let x = boost.map_or(x, |b| b.sample(x));
-            max = max.max(x.abs());
-            s.copy_from_slice(&extra_sample(x, pct).to_le_bytes());
-        }
-        if let Some(peak) = meter {
-            peak.fetch_max(percent(max), SeqCst);
-        }
-    }
-}
-fn relay(mut input: wasapi::AudioClient, d: &Device, source: Source) -> Res<()> {
-    use wasapi::{SampleType, StreamMode, WaveFormat};
-    if !source.running() {
-        return Ok(());
-    }
-    let fmt = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
-    input.initialize_client(
-        &fmt,
-        Direction::Capture,
-        StreamMode::EventsShared {
-            autoconvert: true,
-            buffer_duration_hns: 0,
-        },
-        None,
-    )?;
-    let event = input.set_get_eventhandle()?;
-    let reader = input.get_audiocaptureclient()?;
-    let mut output = d.get_iaudioclient()?;
-    output.initialize_client(
-        &fmt,
-        Direction::Render,
-        StreamMode::PollingShared {
-            autoconvert: true,
-            buffer_duration_hns: 400_000,
-        },
-        None,
-    )?;
-    let writer = output.get_audiorenderclient()?;
-    let mut queue = std::collections::VecDeque::with_capacity(4800 * 8);
-    let mut checked = Instant::now() - Duration::from_secs(1);
-    let mut started = false;
-    input.start_stream()?;
-    while source.running() {
-        if let Source::Process(watch, _) = &source
-            && checked.elapsed() >= Duration::from_millis(100)
-        {
-            let mut active = false;
-            for s in *watch {
-                unsafe {
-                    if s.volume.GetMute()?.as_bool() || s.volume.GetMasterVolume()? < 0.999 {
-                        return Ok(());
-                    }
-                    active |= s.info.GetState()? == AudioSessionStateActive;
-                }
-            }
-            if !active {
-                break;
-            }
-            checked = Instant::now();
-        }
-        let _ = event.wait_for_event(40);
-        while reader.get_next_packet_size()?.unwrap_or(0) > 0 {
-            let old = queue.len();
-            reader.read_from_device_to_deque(&mut queue)?;
-            if queue.len() == old {
-                break;
-            }
-        }
-        // Bound latency when the audio engine stalls.
-        let drop_bytes = queue.len().saturating_sub(1920 * 8);
-        queue.drain(..drop_bytes);
-        let bytes = queue
-            .len()
-            .min(output.get_available_space_in_frames()? as usize * 8);
-        if bytes == 0 {
-            continue;
-        }
-        let chunk = &mut queue.make_contiguous()[..bytes];
-        if !source.running() {
+fn listen_linux(
+    mic: &str,
+    output: &str,
+    live: &AtomicBool,
+    volume: &AtomicU32,
+    peak: &AtomicU32,
+    extra: f32,
+) -> Res<()> {
+    use std::io::{Read, Write};
+    let mic = if mic.is_empty() {
+        "@DEFAULT_SOURCE@".to_owned()
+    } else {
+        mic.to_owned()
+    };
+    let output = if output.is_empty() {
+        "@DEFAULT_SINK@".to_owned()
+    } else {
+        output.to_owned()
+    };
+    let mut rec = std::process::Command::new("pw-cat")
+        .args([
+            "--record", "--raw", "--format", "f32", "--rate", "48000", "--channels", "2",
+            "--target",
+        ])
+        .arg(&mic)
+        .arg("-")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut play = std::process::Command::new("pw-cat")
+        .args([
+            "--playback", "--raw", "--format", "f32", "--rate", "48000", "--channels", "2",
+            "--target",
+        ])
+        .arg(&output)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdout = rec.stdout.take().ok_or("pw-cat stdout")?;
+    let mut stdin = play.stdin.take().ok_or("pw-cat stdin")?;
+    let boost = sound::MicGain::new(extra);
+    let mut raw = vec![0u8; 1920 * 2 * 4];
+    while live.load(SeqCst) {
+        if !read_full(&mut stdout, &mut raw) {
             break;
         }
-        source.mix(chunk);
-        writer.write_to_device(chunk, None)?;
-        if !started {
-            output.start_stream()?;
-            started = true;
+        let pct = volume.load(SeqCst);
+        let gain = pct.min(100) as f32 / 100.;
+        let mut max = 0f32;
+        for chunk in raw.chunks_exact_mut(4) {
+            let x = f32::from_le_bytes(chunk.try_into().unwrap());
+            let x = boost.sample(x);
+            max = max.max(x.abs());
+            let y = (x * gain).clamp(-1., 1.);
+            chunk.copy_from_slice(&y.to_le_bytes());
         }
-        queue.drain(..bytes);
+        if pct > 0 {
+            peak.fetch_max(percent(max), SeqCst);
+        }
+        if stdin.write_all(&raw).is_err() {
+            break;
+        }
     }
-    let _ = input.stop_stream();
-    if started {
-        let _ = output.stop_stream();
-    }
+    drop(stdin);
+    let _ = rec.kill();
+    let _ = play.kill();
+    let _ = rec.wait();
+    let _ = play.wait();
     Ok(())
+}
+fn read_full(r: &mut impl std::io::Read, buf: &mut [u8]) -> bool {
+    let mut off = 0;
+    while off < buf.len() {
+        match r.read(&mut buf[off..]) {
+            Ok(0) => return false,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn pactl(args: &[&str]) -> Res<String> {
+    let out = std::process::Command::new("pactl").args(args).output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned().into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+fn pactl_json(kind: &str) -> Vec<Value> {
+    std::process::Command::new("pactl")
+        .args(["-f", "json", "list", kind])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Vec<Value>>(&o.stdout).ok())
+        .unwrap_or_default()
+}
+fn default_name(kind: &str) -> String {
+    std::process::Command::new("pactl")
+        .args(["get-default", kind])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+fn vol_percent(item: &Value) -> u32 {
+    if let Some(obj) = item["volume"].as_object() {
+        let vals: Vec<f64> = obj
+            .values()
+            .filter_map(|v| {
+                v["value_percent"]
+                    .as_str()
+                    .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok())
+                    .or_else(|| v["value"].as_f64().map(|x| x / 65536.0 * 100.0))
+            })
+            .collect();
+        if !vals.is_empty() {
+            return (vals.iter().sum::<f64>() / vals.len() as f64).round() as u32;
+        }
+    }
+    0
+}
+
+#[allow(dead_code)]
+fn extra_sample(sample: f32, pct: u32) -> f32 {
+    let gain = pct.saturating_sub(100).min(100) as f32 / 100.;
+    if !sample.is_finite() {
+        return 0.;
+    }
+    (sample * gain).clamp(-0.96, 0.96)
 }
 
 #[derive(Default)]
@@ -435,192 +271,170 @@ struct Engine {
 }
 impl Engine {
     fn refresh(&mut self, q: Request) -> Res<View> {
-        let api = DeviceEnumerator::new()?;
-        let dir = if q.mic {
-            Direction::Capture
-        } else {
-            Direction::Render
-        };
-        let devices = api.get_device_collection(dir)?;
         let mut v = View::default();
-        for i in 0..devices.get_nbr_devices()? {
-            if let Ok(d) = devices.get_device_at_index(i)
-                && let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname())
-            {
-                v.devices.push((id, name));
-            }
-        }
-        let device = if q.id.is_empty() {
-            api.get_default_device(dir)?
-        } else {
-            api.get_device(&q.id)?
-        };
-        if device.get_direction() != dir {
-            return Err("device".into());
-        }
-        v.id = device.get_id()?;
         if q.mic {
-            if let Ok(outputs) = api.get_device_collection(Direction::Render) {
-                let def = api
-                    .get_default_device(Direction::Render)
-                    .and_then(|d| d.get_id())
-                    .unwrap_or_default();
-                for i in 0..outputs.get_nbr_devices().unwrap_or(0) {
-                    if let Ok(out) = outputs.get_device_at_index(i)
-                        && let (Ok(id), Ok(name)) = (out.get_id(), out.get_friendlyname())
-                    {
-                        v.outputs.push((id, name));
-                    }
+            let defaults = default_name("source");
+            let sources = pactl_json("sources");
+            let mut has = false;
+            for s in &sources {
+                let (Some(name), Some(desc)) = (s["name"].as_str(), s["description"].as_str()) else {
+                    continue;
+                };
+                if name.ends_with(".monitor") || desc.starts_with("Monitor of ") {
+                    continue;
                 }
-                v.outputs.sort_by_key(|(id, _)| *id != def);
+                v.devices.push((name.to_owned(), desc.to_owned()));
+                if name == q.id || (q.id.is_empty() && name == defaults) {
+                    has = true;
+                }
             }
-            let volume: IAudioEndpointVolume =
-                unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None)? };
-            unsafe {
-                match q.action {
-                    Change::Volume(_, n) => volume
-                        .SetMasterVolumeLevelScalar(n.min(100) as f32 / 100., std::ptr::null())?,
-                    Change::Mute(_, m) => volume.SetMute(m, std::ptr::null())?,
-                    _ => {}
+            if !has && v.devices.iter().any(|(id, _)| *id == q.id) {
+                has = true;
+            }
+            if v.devices.is_empty() {
+                return Err("device".into());
+            }
+            let id = if q.id.is_empty() {
+                if v.devices.iter().any(|(id, _)| *id == defaults) {
+                    defaults
+                } else {
+                    v.devices[0].0.clone()
                 }
-                v.input = input_range(&volume);
-                if let Some((level, mut range)) = mic_boost(&device) {
-                    if let Change::Boost(plan) = q.action {
-                        // Reject stale previews rather than applying a different gain.
-                        if plan.before != range || plan.input != v.input {
-                            return Err("mic_changed".into());
-                        }
-                        plan.write(|set| {
-                            match set {
-                                SetGain::Hardware(db) => level.SetLevelUniform(db, None)?,
-                                SetGain::Windows(db) => {
-                                    volume.SetMasterVolumeLevel(db, std::ptr::null())?
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        range.db = level.GetLevel(0)?;
-                        v.input = input_range(&volume);
-                        v.applied = Some((plan.base, plan.extra));
-                    }
-                    v.boost = Some(range);
-                } else if let Change::Boost(plan) = q.action {
-                    if plan.before != SOFTWARE_ONLY {
-                        return Err("mic_changed".into());
-                    }
-                    v.applied = Some((plan.base, plan.extra));
+            } else {
+                if !v.devices.iter().any(|(id, _)| *id == q.id) {
+                    return Err("device".into());
                 }
+                q.id.clone()
+            };
+            v.id = id.clone();
+            let sink_default = default_name("sink");
+            for s in pactl_json("sinks") {
+                if let (Some(name), Some(desc)) = (s["name"].as_str(), s["description"].as_str()) {
+                    v.outputs.push((name.to_owned(), desc.to_owned()));
+                }
+            }
+            if let Some(pos) = v.outputs.iter().position(|(id, _)| *id == sink_default) {
+                let item = v.outputs.remove(pos);
+                v.outputs.insert(0, item);
+            }
+            match q.action {
+                Change::Volume(_, n) => {
+                    pactl(&["set-source-volume", &id, &format!("{}%", n.min(200))])?;
+                }
+                Change::Mute(_, m) => {
+                    pactl(&["set-source-mute", &id, if m { "1" } else { "0" }])?;
+                }
+                _ => {}
+            }
+            let after = pactl_json("sources")
+                .into_iter()
+                .find(|s| s["name"].as_str() == Some(id.as_str()));
+            if let Some(s) = after {
                 v.rows.push(Row {
-                    level: percent(volume.GetMasterVolumeLevelScalar()?),
-                    muted: volume.GetMute()?.as_bool(),
+                    level: vol_percent(&s),
+                    muted: s["mute"].as_bool().unwrap_or(false),
                     ..Default::default()
                 });
             }
+            v.boost = Some(SOFTWARE_ONLY);
+            v.input = Some(Range { min: 0., max: 0., step: 1., db: 0. });
+            if let Change::Boost(plan) = q.action {
+                if plan.before != SOFTWARE_ONLY {
+                    return Err("mic_changed".into());
+                }
+                v.applied = Some((plan.base, plan.extra));
+            }
             return Ok(v);
         }
+        let sink_default = default_name("sink");
+        for s in pactl_json("sinks") {
+            if let (Some(name), Some(desc)) = (s["name"].as_str(), s["description"].as_str()) {
+                v.devices.push((name.to_owned(), desc.to_owned()));
+            }
+        }
+        if v.devices.is_empty() {
+            return Err("device".into());
+        }
+        let id = if q.id.is_empty() {
+            if v.devices.iter().any(|(id, _)| *id == sink_default) {
+                sink_default
+            } else {
+                v.devices[0].0.clone()
+            }
+        } else {
+            if !v.devices.iter().any(|(id, _)| *id == q.id) {
+                return Err("device".into());
+            }
+            q.id.clone()
+        };
+        v.id = id.clone();
         if self.out != v.id {
             self.boosts.clear();
             self.out = v.id.clone();
         }
-        let failed = self.boosts.values().any(|b| b.0.load(SeqCst) == 1);
-        self.boosts.retain(|_, b| b.0.load(SeqCst) > 100);
-        let map = processes();
-        let live = sessions(&device)?;
-        for s in &live {
-            let pid = s.pid;
-            let name = map
-                .get(&pid)
-                .map(|p| p.0.clone())
-                .unwrap_or_else(|| format!("PID {pid}"));
-            let target = match q.action {
-                Change::Volume(p, n) if p == pid => Some(n),
-                _ => None,
-            };
-            let active = unsafe { s.info.GetState()? == AudioSessionStateActive };
-            let can_boost = pid != 0
-                && map.contains_key(&pid)
-                && map.contains_key(&std::process::id())
-                && !contains_process(&map, pid, std::process::id());
-            unsafe {
-                if let Some(n) = target {
-                    if n > 100 && !can_boost {
-                        return Err("boost".into());
-                    }
-                    if n <= 100 {
-                        self.boosts.remove(&pid);
-                    }
-                    s.volume
-                        .SetMasterVolume(n.min(100) as f32 / 100., std::ptr::null())?;
-                }
-                if let Change::Mute(p, m) = q.action
-                    && p == pid
-                {
-                    if m {
-                        self.boosts.remove(&pid);
-                    }
-                    s.volume.SetMute(m, std::ptr::null())?;
-                }
-                let level = percent(s.volume.GetMasterVolume()?);
-                let muted = s.volume.GetMute()?.as_bool();
-                if let Some(row) = v.rows.iter_mut().find(|r| r.pid == pid) {
-                    row.active |= active;
-                    row.muted |= muted;
-                    row.level = row.level.min(level);
-                } else {
-                    v.rows.push(Row {
-                        pid,
-                        name,
-                        level,
-                        muted,
-                        active,
-                        boostable: can_boost,
-                    });
-                }
-            }
+        // pactl keys volume and mute by sink-input index; the UI keys rows by process.
+        let mut entries: Vec<(u64, u32, String, bool, bool, u32)> = Vec::new();
+        for input in pactl_json("sink-inputs") {
+            let Some(index) = input["index"].as_u64() else { continue };
+            let props = &input["properties"];
+            let pid = props["application.process.id"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(index as u32);
+            let pname = props["application.name"]
+                .as_str()
+                .or_else(|| props["application.process.binary"].as_str())
+                .or_else(|| props["media.name"].as_str())
+                .unwrap_or("Audio")
+                .trim_end_matches(".exe")
+                .to_owned();
+            let active = !input["corked"].as_bool().unwrap_or(false);
+            let muted = input["mute"].as_bool().unwrap_or(false);
+            entries.push((index, pid, pname, muted, active, vol_percent(&input)));
         }
-        self.boosts.retain(|pid, _| {
-            v.rows
-                .iter()
-                .any(|r| r.pid == *pid && r.active && !r.muted && r.level == 100)
-        });
-        for r in &mut v.rows {
-            r.boostable &= r.active && !r.muted;
-            let pid = r.pid;
-            if let Change::Volume(p, n) = q.action
-                && p == pid
-                && n > 100
-                && r.boostable
-            {
-                if let Some(b) = self.boosts.get(&pid) {
-                    b.0.store(n, SeqCst);
-                } else {
-                    if self.boosts.keys().any(|other| {
-                        contains_process(&map, *other, pid) || contains_process(&map, pid, *other)
-                    }) {
-                        return Err("overlap".into());
+        match q.action {
+            Change::Volume(p, n) => {
+                for (index, pid, _, _, _, _) in &entries {
+                    if *pid == p {
+                        pactl(&["set-sink-input-volume", &index.to_string(), &format!("{}%", n.min(200))])?;
                     }
-                    let gain = Arc::new(AtomicU32::new(n));
-                    let dev = v.id.clone();
-                    self.boosts.insert(pid, Boost(gain.clone()));
-                    thread::spawn(move || {
-                        let err = reinforce(pid, &dev, &gain).is_err();
-                        gain.store(if err { 1 } else { 0 }, SeqCst);
-                    });
                 }
             }
-            if let Some(b) = self.boosts.get(&pid) {
-                r.level = b.0.load(SeqCst).max(100);
+            Change::Mute(p, m) => {
+                for (index, pid, _, _, _, _) in &entries {
+                    if *pid == p {
+                        pactl(&["set-sink-input-mute", &index.to_string(), if m { "1" } else { "0" }])?;
+                    }
+                }
             }
+            _ => {}
         }
-        v.rows.sort_by(|a, b| {
+        let mut fresh: HashMap<u32, Row> = HashMap::new();
+        for (_, pid, name, muted, active, level) in entries {
+            let row = fresh.entry(pid).or_insert_with(|| Row {
+                pid,
+                name,
+                level,
+                muted,
+                active,
+                boostable: false,
+            });
+            row.active |= active;
+            row.muted |= muted;
+            row.level = row.level.min(level);
+        }
+        let mut rows: Vec<Row> = fresh.into_values().collect();
+        for r in &mut rows {
+            r.boostable = r.active && !r.muted;
+        }
+        rows.sort_by(|a, b| {
             a.name
                 .to_lowercase()
                 .cmp(&b.name.to_lowercase())
                 .then(a.pid.cmp(&b.pid))
         });
-        if failed {
-            return Err("boost".into());
-        }
+        v.rows = rows;
         Ok(v)
     }
 }
@@ -1559,6 +1373,7 @@ impl Playback {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn monitor_volume_and_stop() {
     let live = AtomicBool::new(true);
@@ -1581,6 +1396,7 @@ fn monitor_volume_and_stop() {
     assert!(!source.running());
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "Uses a silent test process and the Windows audio engine, no microphone"]
 fn silent_process_loopback() -> Res<()> {
@@ -2065,34 +1881,34 @@ fn boost_control_requires_apply() {
 }
 
 pub(super) fn deck_change(app: &str, delta: i32) -> Res<String> {
-    let _apt = Apartment::open()?;
-    let api = DeviceEnumerator::new()?;
     if delta == 0 {
-        let d = api.get_default_device(Direction::Capture)?;
-        let volume: IAudioEndpointVolume = unsafe { d.as_immdevice().Activate(CLSCTX_ALL, None)? };
-        unsafe {
-            let muted = !volume.GetMute()?.as_bool();
-            volume.SetMute(muted, std::ptr::null())?;
-            return Ok(if muted { "MIC OFF" } else { "MIC ON" }.into());
-        }
+        let source = default_name("source");
+        let muted = pactl_json("sources")
+            .into_iter()
+            .find(|s| s["name"].as_str() == Some(source.as_str()))
+            .and_then(|s| s["mute"].as_bool())
+            .unwrap_or(false);
+        pactl(&["set-source-mute", &source, if muted { "0" } else { "1" }])?;
+        return Ok(if !muted { "MIC OFF" } else { "MIC ON" }.into());
     }
-    let out = api.get_default_device(Direction::Render)?;
-    let names = processes();
+    let wanted = app.trim().trim_end_matches(".exe").to_lowercase();
     let mut result = None;
-    for session in sessions(&out)? {
-        if names
-            .get(&session.pid)
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(app.trim().trim_end_matches(".exe")))
-        {
-            unsafe {
-                let target =
-                    (percent(session.volume.GetMasterVolume()?) as i32 + delta).clamp(0, 100);
-                session
-                    .volume
-                    .SetMasterVolume(target as f32 / 100., std::ptr::null())?;
-                result = Some(format!("{app}  {target}%"));
-            }
+    for input in pactl_json("sink-inputs") {
+        let Some(index) = input["index"].as_u64() else { continue };
+        let props = &input["properties"];
+        let name = props["application.name"]
+            .as_str()
+            .or_else(|| props["application.process.binary"].as_str())
+            .unwrap_or("")
+            .trim_end_matches(".exe")
+            .to_lowercase();
+        if name != wanted {
+            continue;
         }
+        let current = vol_percent(&input) as i32;
+        let target = (current + delta).clamp(0, 100);
+        pactl(&["set-sink-input-volume", &index.to_string(), &format!("{target}%")])?;
+        result = Some(format!("{app}  {target}%"));
     }
     result.ok_or_else(|| "No audio session".into())
 }

@@ -1,5 +1,6 @@
 use super::*;
 use layout::*;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::HWND,
     Media::MediaFoundation::*,
@@ -7,11 +8,60 @@ use windows::Win32::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT,
     },
 };
+#[cfg(windows)]
 use windows::core::HSTRING;
 #[path = "frames.rs"]
 mod frames;
 // The last chosen playback volume, kept while QUANT runs.
 static VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+#[cfg(windows)]
+type PositionKind = windows::core::GUID;
+#[cfg(not(windows))]
+type PositionKind = i32;
+#[cfg(windows)]
+type PositionValue = PROPVARIANT;
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug)]
+struct PositionValue(i64);
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug)]
+struct BoolValue(bool);
+#[cfg(not(windows))]
+impl BoolValue {
+    fn as_bool(self) -> bool {
+        self.0
+    }
+}
+#[cfg(windows)]
+type PositionResult = windows::core::Result<PROPVARIANT>;
+#[cfg(not(windows))]
+type PositionResult = std::result::Result<PositionValue, String>;
+#[cfg(windows)]
+use windows::Win32::Media::MediaFoundation::MFP_POSITIONTYPE_100NS;
+#[cfg(not(windows))]
+const MFP_POSITIONTYPE_100NS: i32 = 0;
+#[cfg(not(windows))]
+const MFP_MEDIAPLAYER_STATE_PLAYING: i32 = 1;
+#[cfg(not(windows))]
+const MFP_MEDIAPLAYER_STATE_PAUSED: i32 = 2;
+#[cfg(not(windows))]
+impl TryFrom<&PositionValue> for i64 {
+    type Error = ();
+    fn try_from(v: &PositionValue) -> std::result::Result<i64, ()> {
+        Ok(v.0)
+    }
+}
+#[cfg(windows)]
+fn position_value(ticks: i64) -> PositionValue {
+    PROPVARIANT::from(ticks)
+}
+#[cfg(not(windows))]
+fn position_value(ticks: i64) -> PositionValue {
+    PositionValue(ticks)
+}
+
+#[cfg(windows)]
 struct Video {
     child: isize,
     frames: Option<frames::Frames>,
@@ -20,6 +70,7 @@ struct Video {
     mf: bool,
     last: Option<Rect>,
 }
+#[cfg(windows)]
 impl Drop for Video {
     fn drop(&mut self) {
         self.frames = None;
@@ -40,6 +91,7 @@ impl Drop for Video {
         }
     }
 }
+#[cfg(windows)]
 impl Video {
     fn load(hwnd: isize, path: &Path) -> Result<Self> {
         unsafe {
@@ -123,6 +175,204 @@ impl Video {
         }
     }
 }
+#[cfg(not(windows))]
+#[derive(Clone)]
+struct Player {
+    state: Arc<Mutex<PlayerState>>,
+    path: PathBuf,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+#[cfg(not(windows))]
+struct PlayerState {
+    playing: bool,
+    base: i64,
+    since: Instant,
+    duration: i64,
+    muted: bool,
+    volume: f32,
+}
+#[cfg(not(windows))]
+impl PositionValue {
+    fn secs(&self) -> f64 {
+        (self.0.max(0) as f64) / 1e7
+    }
+}
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+impl Player {
+    fn new(path: &Path) -> Result<Self> {
+        let probe = engine::hidden(std::process::Command::new(engine::tool("ffprobe.exe")))
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .map_err(err)?;
+        let duration = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .max(0.0);
+        Ok(Self {
+            state: Arc::new(Mutex::new(PlayerState {
+                playing: false,
+                base: 0,
+                since: Instant::now(),
+                duration: (duration * 1e7) as i64,
+                muted: false,
+                volume: f32::from_bits(VOLUME.load(SeqCst)),
+            })),
+            path: path.to_owned(),
+            child: Arc::new(Mutex::new(None)),
+        })
+    }
+    fn current(&self) -> PlayerState {
+        let s = self.state.lock().unwrap();
+        PlayerState {
+            playing: s.playing,
+            base: s.base,
+            since: s.since,
+            duration: s.duration,
+            muted: s.muted,
+            volume: s.volume,
+        }
+    }
+    fn stop_child(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    fn spawn_audio(&self, from_ticks: i64) {
+        self.stop_child();
+        let s = self.current();
+        let mut cmd = std::process::Command::new("ffplay");
+        cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss"])
+            .arg(format!("{:.3}", from_ticks.max(0) as f64 / 1e7))
+            .arg("-volume")
+            .arg(format!("{}", (s.volume.max(0.0).min(1.0) * 100.0).round() as i32))
+            .arg(&self.path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if s.muted {
+            cmd.arg("-an");
+        }
+        if let Ok(child) = cmd.spawn() {
+            *self.child.lock().unwrap() = Some(child);
+        }
+    }
+    fn GetState(&self) -> std::result::Result<i32, String> {
+        let s = self.current();
+        Ok(if s.playing { MFP_MEDIAPLAYER_STATE_PLAYING } else { MFP_MEDIAPLAYER_STATE_PAUSED })
+    }
+    fn GetPosition(&self, _kind: &PositionKind) -> PositionResult {
+        let s = self.current();
+        let pos = if s.playing {
+            s.base + s.since.elapsed().as_nanos() as i64 / 100
+        } else {
+            s.base
+        };
+        Ok(PositionValue(pos.min(s.duration.max(0))))
+    }
+    fn GetDuration(&self, _kind: &PositionKind) -> PositionResult {
+        Ok(PositionValue(self.current().duration))
+    }
+    fn GetMute(&self) -> std::result::Result<BoolValue, String> {
+        Ok(BoolValue(self.current().muted))
+    }
+    fn GetVolume(&self) -> std::result::Result<f32, String> {
+        Ok(self.current().volume)
+    }
+    fn SetPosition(&self, _kind: &PositionKind, value: &PositionValue) -> std::result::Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        s.base = value.0.clamp(0, s.duration.max(0));
+        s.since = Instant::now();
+        let playing = s.playing;
+        drop(s);
+        if playing {
+            self.spawn_audio(value.0);
+        }
+        Ok(())
+    }
+    fn Play(&self) -> std::result::Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        if s.playing {
+            return Ok(());
+        }
+        if s.base >= s.duration.max(0) {
+            s.base = 0;
+        }
+        s.playing = true;
+        s.since = Instant::now();
+        let at = s.base;
+        drop(s);
+        self.spawn_audio(at);
+        Ok(())
+    }
+    fn Pause(&self) -> std::result::Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        if s.playing {
+            let pos = s.base + s.since.elapsed().as_nanos() as i64 / 100;
+            s.base = pos.min(s.duration.max(0));
+            s.playing = false;
+        }
+        drop(s);
+        self.stop_child();
+        Ok(())
+    }
+    fn SetMute(&self, muted: bool) -> std::result::Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        s.muted = muted;
+        let playing = s.playing;
+        let at = if playing { s.base + s.since.elapsed().as_nanos() as i64 / 100 } else { s.base };
+        drop(s);
+        if playing {
+            self.spawn_audio(at.min(self.current().duration));
+        }
+        Ok(())
+    }
+    fn SetVolume(&self, volume: f32) -> std::result::Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        s.volume = volume.clamp(0.0, 1.0);
+        let playing = s.playing;
+        let at = if playing { s.base + s.since.elapsed().as_nanos() as i64 / 100 } else { s.base };
+        drop(s);
+        if playing {
+            self.spawn_audio(at.min(self.current().duration));
+        }
+        Ok(())
+    }
+    fn UpdateVideo(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn Shutdown(&self) -> std::result::Result<(), String> {
+        self.Pause()
+    }
+}
+#[cfg(not(windows))]
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+#[cfg(not(windows))]
+struct Video {
+    frames: Option<frames::Frames>,
+    player: Option<Player>,
+}
+#[cfg(not(windows))]
+impl Video {
+    fn load(_hwnd: isize, path: &Path) -> Result<Self> {
+        let player = Player::new(path)?;
+        Ok(Self { frames: None, player: Some(player) })
+    }
+    fn paint(&mut self, ui: &mut Ui, r: Rect, path: &Path, seconds: f64, _large: bool) {
+        let frames = self
+            .frames
+            .get_or_insert_with(|| frames::Frames::start(path.to_owned(), ui.ctx().clone()));
+        frames.paint(ui, r, seconds);
+    }
+}
+
 pub struct Preview {
     path: PathBuf,
     image: Option<TextureHandle>,
@@ -1081,7 +1331,7 @@ impl App {
             let player = v.video.as_ref().and_then(|video| video.player.as_ref());
             let (playing, mut pos, duration, muted, volume) = if let Some(p) = player {
                 unsafe {
-                    let secs = |v: windows::core::Result<PROPVARIANT>| {
+                    let secs = |v: PositionResult| {
                         v.ok()
                             .and_then(|n| i64::try_from(&n).ok())
                             .unwrap_or_default()
@@ -1201,7 +1451,7 @@ impl App {
                     if change && duration > 0. {
                         let _ = p.SetPosition(
                             &MFP_POSITIONTYPE_100NS,
-                            &PROPVARIANT::from((pos * 1e7) as i64),
+                            &position_value((pos * 1e7) as i64),
                         );
                     }
                     if play {
@@ -1327,6 +1577,7 @@ impl App {
     }
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "Requires Windows Media Foundation and bundled ffmpeg"]
 fn hidden_playback_and_release() {
@@ -1491,7 +1742,7 @@ fn hidden_playback_and_release() {
     assert!(!target.exists());
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn check_clip_frame(path: &Path) {
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();

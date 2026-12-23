@@ -338,10 +338,7 @@ fn fingerprint(p: &Path, dir: &Path, cancel: &AtomicBool) -> Result<Option<Print
     }))
 }
 pub fn duplicates(root: &Path, near: bool, cancel: &AtomicBool) -> Result<Scan> {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        os::windows::fs::MetadataExt,
-    };
+    use std::collections::{BTreeMap, HashMap};
     if !root.is_dir() {
         return Err("Folder".into());
     }
@@ -364,9 +361,24 @@ pub fn duplicates(root: &Path, near: bool, cancel: &AtomicBool) -> Result<Scan> 
                 report.skipped += 1;
                 continue;
             };
-            if meta.file_attributes() & (0x400 | 0x1000) != 0 {
-                report.skipped += 1;
-                continue;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & (0x400 | 0x1000) != 0 {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let hidden = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.');
+                if hidden || entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                    report.skipped += 1;
+                    continue;
+                }
             }
             if meta.is_dir() {
                 todo.push(entry.path())
