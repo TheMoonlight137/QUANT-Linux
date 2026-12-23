@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/noqter/QUANT/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/noqter/QUANT?style=flat-square&amp;label=Release&amp;labelColor=19191d&amp;color=60e5a0"></a>
-  <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows_10_%2F_11-x64-79b8ff?style=flat-square&amp;labelColor=19191d">
+  <img alt="Arch Linux x64" src="https://img.shields.io/badge/Arch_Linux-x64-79b8ff?style=flat-square&amp;labelColor=19191d">
   <a href="https://github.com/noqter/QUANT/releases"><img alt="Total release downloads" src="https://img.shields.io/github/downloads/noqter/QUANT/total?style=flat-square&amp;label=Downloads&amp;labelColor=19191d&amp;color=79b8ff"></a>
   <img alt="README visits since the counter was added" src="https://hits.sh/github.com/noqter/QUANT.svg?style=flat-square&amp;label=Visits&amp;color=60e5a0&amp;labelColor=19191d">
 </p>
