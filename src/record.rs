@@ -867,9 +867,10 @@ impl App {
                 if c.games_only {
                     hint(
                         ui,
-                        t(
-                            "Klipuje, jen když běží hra (Steam, Riot, Epic, Roblox a hry z herního panelu Windows). Jinak nic nezatěžuje.",
-                            "Clips only while a game runs (Steam, Riot, Epic, Roblox and games known to the Windows Game Bar). Otherwise it uses nothing.",
+                        tr(
+                            en,
+                            "Klipuje, jen když běží hra (Steam, Lutris, Heroic, hry z nabídky nebo okna steam_app_*). Jinak nic nezatěžuje.",
+                            "Clips only while a game runs (Steam, Lutris, Heroic, .desktop games or steam_app_* windows). Otherwise it uses nothing.",
                         ),
                     );
                 } else if c.fullscreen_only {

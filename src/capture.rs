@@ -557,7 +557,7 @@ fn foreground_fullscreen(window: usize, monitor: u32, _app: &AppHandle) -> bool 
     }
 }
 // Launchers, editors and tools that sit next to games or in a game library.
-const NOT_GAMES: [&str; 15] = [
+const NOT_GAMES: [&str; 21] = [
     "robloxstudiobeta.exe",
     "leagueclientux.exe",
     "leagueclient.exe",
@@ -573,6 +573,12 @@ const NOT_GAMES: [&str; 15] = [
     "bottles",
     "prismlauncher",
     "quant",
+    "steam",
+    "steamwebhelper",
+    "twintaillauncher",
+    "protonplus",
+    "moonlight",
+    "sober-capped",
 ];
 fn game_path(path: &str, names: &std::collections::HashSet<String>) -> bool {
     let norm = path.replace('\\', "/");
@@ -585,16 +591,103 @@ fn game_path(path: &str, names: &std::collections::HashSet<String>) -> bool {
             || file == "robloxplayerbeta.exe"
             || [
                 "/steamapps/common/",
+                "/steam/steamapps/",
+                "/steamlibrary/steamapps/",
                 "/riot games/",
                 "/epic games/",
                 "/xboxgames/",
                 "/gog galaxy/games/",
                 "/lutris/",
                 "/heroic/",
-                "/.var/app/",
             ]
             .iter()
             .any(|dir| norm_lower.contains(dir)))
+}
+/// Text describing a process and its ancestors: executable path, command line,
+/// working directory and Steam/Proton markers from the environment.
+#[cfg(not(windows))]
+fn process_tree_text(pid: u32) -> String {
+    let mut text = String::new();
+    let mut cur = pid;
+    for _ in 0..6 {
+        if cur <= 1 {
+            break;
+        }
+        if let Ok(exe) = fs::read_link(format!("/proc/{cur}/exe")) {
+            text.push_str(&exe.to_string_lossy());
+            text.push(' ');
+        }
+        if let Ok(cmd) = fs::read(format!("/proc/{cur}/cmdline")) {
+            for part in cmd.split(|&b| b == 0) {
+                if !part.is_empty() {
+                    text.push_str(&String::from_utf8_lossy(part));
+                    text.push(' ');
+                }
+            }
+        }
+        if let Ok(cwd) = fs::read_link(format!("/proc/{cur}/cwd")) {
+            text.push_str(&cwd.to_string_lossy());
+            text.push(' ');
+        }
+        if let Ok(env) = fs::read(format!("/proc/{cur}/environ")) {
+            for part in env.split(|&b| b == 0) {
+                let var = String::from_utf8_lossy(part);
+                if let Some(v) = var
+                    .strip_prefix("SteamAppId=")
+                    .or_else(|| var.strip_prefix("SteamGameId="))
+                    .or_else(|| var.strip_prefix("STEAM_COMPAT_APP_ID="))
+                {
+                    if v.trim().parse::<u64>().is_ok_and(|n| n > 0) {
+                        // Mark as a Steam game without relying on the path layout.
+                        text.push_str(" /steamapps/common/ ");
+                    }
+                }
+            }
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            break;
+        };
+        let Some(close) = stat.rfind(')') else { break };
+        let ppid = stat[close + 1..]
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    text
+}
+#[cfg(not(windows))]
+fn window_is_game(pid: u64, class: &str, names: &std::collections::HashSet<String>) -> bool {
+    let class = class.trim();
+    if class.is_empty() {
+        return false;
+    }
+    if class.to_lowercase().starts_with("steam_app_") {
+        return true;
+    }
+    if game_path(class, names) {
+        return true;
+    }
+    if pid > 0 {
+        let text = process_tree_text(pid as u32);
+        if game_path(&text, names) {
+            return true;
+        }
+        // Windows games under Proton often report the .exe name as the class.
+        let lower = class.to_lowercase();
+        if (lower.ends_with(".exe")
+            || text.to_lowercase().contains("/drive_c/")
+            || text.to_lowercase().contains("wine"))
+            && names.contains(lower.trim_end_matches(".exe"))
+        {
+            return true;
+        }
+    }
+    false
 }
 pub(super) fn image(pid: u32) -> Option<String> {
     image_path(pid).map(|p| p.to_lowercase())
@@ -680,7 +773,12 @@ impl Games {
         {
             self.names = super::system::known_games()
                 .iter()
-                .map(|p| p.rsplit('\\').next().unwrap_or(p).to_owned())
+                .map(|p| {
+                    p.rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(p)
+                        .to_lowercase()
+                })
                 .collect();
             self.loaded = Some(Instant::now());
             self.seen.clear();
@@ -706,7 +804,8 @@ impl Games {
             .as_str()
             .or_else(|| win["initialClass"].as_str())
             .unwrap_or_default();
-        !class.is_empty() && game_path(class, &self.names)
+        let pid = win["pid"].as_u64().unwrap_or(0);
+        window_is_game(pid, class, &self.names)
     }
     #[cfg(windows)]
     fn running(&mut self) -> bool {
@@ -752,7 +851,8 @@ impl Games {
                 .as_str()
                 .or_else(|| c["initialClass"].as_str())
                 .unwrap_or_default();
-            !class.is_empty() && game_path(class, &self.names)
+            let pid = c["pid"].as_u64().unwrap_or(0);
+            window_is_game(pid, class, &self.names)
         })
     }
 }
@@ -2527,6 +2627,26 @@ mod tests {
             binding(key).unwrap();
         }
         assert!(binding("Ctrl+Mouse9").is_err());
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn flatpak_desktop_process_is_not_a_game() {
+        let names: std::collections::HashSet<String> =
+            ["steam", "multitode", "tetr.io"].into_iter().map(String::from).collect();
+        // VS Code is a Flatpak app; its cwd/cmdline under ~/.var/app must not count as a game.
+        assert!(!game_path(
+            "/home/x/.var/app/com.visualstudio.code/data/vscode",
+            &names
+        ));
+        assert!(!game_path("kitty", &names));
+        // Steam libraries and known desktop entries are games.
+        assert!(game_path(
+            "/home/x/.local/share/Steam/steamapps/common/Game/game.exe",
+            &names
+        ));
+        assert!(game_path("multitode", &names));
+        assert!(window_is_game(0, "steam_app_322170", &names));
+        assert!(!window_is_game(0, "com.visualstudio.code", &names));
     }
     #[test]
     fn linux_defaults_avoid_vt_switch_shortcuts() {

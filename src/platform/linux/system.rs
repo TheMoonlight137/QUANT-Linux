@@ -303,11 +303,33 @@ fn collect_game(path: &Path, out: &mut Vec<String>) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    if text.contains("Categories=") && text.contains("Game") {
-        if let Some(exec) = text.lines().find_map(|l| l.strip_prefix("Exec=")) {
-            if let Some(prog) = exec.split_whitespace().next() {
-                out.push(prog.to_lowercase());
-            }
-        }
+    let is_game = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("Categories="))
+        .any(|cats| cats.split(';').any(|c| c.trim() == "Game"));
+    if !is_game {
+        return;
+    }
+    let Some(exec) = text.lines().find_map(|l| l.strip_prefix("Exec=")) else {
+        return;
+    };
+    let mut words = exec.split_whitespace();
+    let mut prog = words.next().unwrap_or_default();
+    // Skip wrappers such as `env VAR=value game` and flatpak-style commands.
+    while prog.is_empty()
+        || prog == "env"
+        || prog == "flatpak"
+        || prog == "sh"
+        || prog == "bash"
+        || prog.ends_with('=')
+        || (prog.contains('=') && !prog.contains('/'))
+    {
+        let Some(next) = words.next() else { return };
+        prog = next;
+    }
+    let prog = prog.trim_matches(|c| c == '"' || c == '\'' || c == ',');
+    let name = prog.rsplit(['/', '\\']).next().unwrap_or(prog).to_lowercase();
+    if !name.is_empty() {
+        out.push(name);
     }
 }
