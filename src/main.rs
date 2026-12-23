@@ -195,10 +195,19 @@ impl AppHandle {
         #[cfg(not(windows))]
         {
             use eframe::egui::ViewportCommand;
-            self.ctx.send_viewport_cmd(ViewportCommand::Visible(on));
-            if on {
-                self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+            // Wayland has no client-side hide/unhide; on Hyprland QUANT uses a
+            // private special workspace for minimize/restore.
+            let handled = if on {
+                layout::linux_show_window()
+            } else {
+                layout::linux_hide_window()
+            };
+            if !handled {
+                self.ctx.send_viewport_cmd(ViewportCommand::Visible(on));
+                if on {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
             }
         }
         self.ctx.request_repaint()
@@ -1228,8 +1237,6 @@ fn main() -> eframe::Result {
         if single_instance(std::env::args_os().any(|a| a == "--updated")) {
             return Ok(());
         }
-        // Linux wallpapers/tray launches are not system autostart entries.
-        let _ = gtk::init();
     }
     import_legacy();
     updates::clear_staged();

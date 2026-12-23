@@ -33,9 +33,11 @@ opened (hover shows why):
   expose monitor gamma ramps (it remains available on X11).
 
 - **Stream Dock** is a Linux extra: it edits OpenDeck profiles and assigns
-  buttons to Run Command, Open URL, or QUANT presets (clip, record, replay,
-  screenshot). Saving restarts OpenDeck so the device picks up changes. It
-  needs OpenDeck (`~/.config/opendeck/profiles`) and leaves encoders untouched.
+  both the 3×3 buttons and the 3 rotary knobs (encoders) to Run Command, Open
+  URL, or QUANT presets (clip, record, replay, screenshot). Knobs also get a
+  rotate command (with `%d` ticks) or clockwise/anticlockwise URLs. Saving
+  restarts OpenDeck in the background so the device picks up changes. It needs
+  OpenDeck (`~/.config/opendeck/profiles`).
 
 Other Linux limitations to know about:
 
@@ -64,8 +66,9 @@ Other Linux limitations to know about:
   floating recording badge are previews/placeholders on Linux; recording status
   is shown in the main window and sidebar.
 - **Window manager:** on Hyprland window sizes and positions are applied via
-  `hyprctl`; the window close button quits the app directly. Hyprland's config
-  may suppress maximize, and Hyprland does not support minimize.
+  `hyprctl`, maximize/restore uses the compositor toggle, and minimize moves
+  QUANT to a private special workspace — click the QUANT tray icon in the bar
+  (or run `QUANT --show`) to restore it. The close button quits the app directly.
 
 ## One app, two layouts
 

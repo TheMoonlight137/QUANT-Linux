@@ -112,6 +112,55 @@ fn hypr_apply_geometry(size: Vec2, saved: Option<Pos2>) -> bool {
     ));
     ok
 }
+#[cfg(not(windows))]
+fn hypr_active_workspace_id() -> Option<String> {
+    let out = std::process::Command::new("hyprctl")
+        .args(["activeworkspace", "-j"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["id"].as_i64().map(|id| id.to_string())
+}
+/// Hide QUANT on Hyprland by moving it to a private special workspace.
+#[cfg(not(windows))]
+pub(super) fn linux_hide_window() -> bool {
+    if !hypr_available() {
+        return false;
+    }
+    let Some(win) = own_hypr_window() else { return false };
+    hypr_dispatch(&format!(
+        "hl.dsp.window.move({{workspace=\"special:quant-minimized\",follow=false,window=\"address:{}\"}})",
+        win.address
+    ))
+}
+/// Restore QUANT from the special workspace to the active workspace.
+#[cfg(not(windows))]
+pub(super) fn linux_show_window() -> bool {
+    if hypr_available() {
+        let Some(win) = own_hypr_window() else { return false };
+        let ws = hypr_active_workspace_id().unwrap_or_else(|| "e+0".into());
+        let moved = hypr_dispatch(&format!(
+            "hl.dsp.window.move({{workspace=\"{ws}\",follow=true,window=\"address:{}\"}})",
+            win.address
+        ));
+        let _ = hypr_dispatch(&format!(
+            "hl.dsp.focus({{window=\"address:{}\"}})",
+            win.address
+        ));
+        return moved;
+    }
+    false
+}
+#[cfg(not(windows))]
+fn hypr_toggle_maximized() -> bool {
+    let Some(win) = own_hypr_window() else { return false };
+    hypr_dispatch(&format!(
+        "hl.dsp.window.fullscreen({{mode=\"maximized\",action=\"toggle\",window=\"address:{}\"}})",
+        win.address
+    ))
+}
+
 static ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 /// The accent colour. Green unless the user picked another one.
 pub fn green() -> Color32 {
@@ -1004,11 +1053,34 @@ impl App {
                     "minimize" => {
                         self.mixer.stop_listening();
                         self.phone.leave();
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true))
+                        #[cfg(not(windows))]
+                        let hypr = if hypr_available() {
+                            self.a.visible(false);
+                            true
+                        } else {
+                            false
+                        };
+                        #[cfg(windows)]
+                        let hypr = false;
+                        if !hypr {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true))
+                        }
                     }
-                    "maximize" => ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(
-                        !ui.input(|i| i.viewport().maximized.unwrap_or(false)),
-                    )),
+                    "maximize" => {
+                        #[cfg(not(windows))]
+                        let hypr = if hypr_available() {
+                            hypr_toggle_maximized()
+                        } else {
+                            false
+                        };
+                        #[cfg(windows)]
+                        let hypr = false;
+                        if !hypr {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(
+                                !ui.input(|i| i.viewport().maximized.unwrap_or(false)),
+                            ))
+                        }
+                    }
                     "mode" => self.toggle(),
                     _ => {
                         self.go("tools");

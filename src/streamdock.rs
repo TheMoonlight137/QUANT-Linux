@@ -6,12 +6,45 @@ use layout::{MUTED, RED, TEXT, action_cell, choose, green, primary, tr};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 use std::result::Result;
+use std::time::{Duration, Instant};
 
 const STARTER: &str = "com.amansprojects.starterpack.sdPlugin";
 const RUN_UUID: &str = "com.amansprojects.starterpack.runcommand";
 const URL_UUID: &str = "com.amansprojects.starterpack.openurl";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Key(usize),
+    Encoder(usize),
+}
+impl Default for Target {
+    fn default() -> Self {
+        Target::Key(0)
+    }
+}
+impl Target {
+    fn index(self) -> usize {
+        match self {
+            Self::Key(i) | Self::Encoder(i) => i,
+        }
+    }
+    fn array(self) -> &'static str {
+        match self {
+            Self::Key(_) => "keys",
+            Self::Encoder(_) => "sliders",
+        }
+    }
+    fn is_encoder(self) -> bool {
+        matches!(self, Self::Encoder(_))
+    }
+    fn context(self) -> String {
+        match self {
+            Self::Key(i) => format!("Keypad.{i}.0"),
+            Self::Encoder(i) => format!("Encoder.{i}.0"),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ProfileRef {
@@ -27,11 +60,14 @@ pub struct Panel {
     loaded: bool,
     index: usize,
     data: Value,
-    selected: usize,
+    selected: Target,
     kind: String,
     command: String,
+    rotate: String,
+    clockwise: String,
+    anticlockwise: String,
     label: String,
-    slot_loaded: Option<usize>,
+    slot_loaded: Option<Target>,
     feedback: String,
     error: String,
 }
@@ -173,11 +209,21 @@ fn action_json(url: bool, state: &Value) -> Value {
     })
 }
 
-fn make_instance(slot: usize, kind: &str, command: &str, label: &str) -> Result<Option<Value>, String> {
-    let (is_url, cmd, default_label) = match kind {
+struct Draft<'a> {
+    target: Target,
+    kind: &'a str,
+    command: &'a str,
+    rotate: &'a str,
+    clockwise: &'a str,
+    anticlockwise: &'a str,
+    label: &'a str,
+}
+
+fn make_instance(d: &Draft) -> Result<Option<Value>, String> {
+    let (is_url, cmd, default_label) = match d.kind {
         "clear" => return Ok(None),
-        "run" => (false, command.trim().to_owned(), ""),
-        "url" => (true, command.trim().to_owned(), ""),
+        "run" => (false, d.command.trim().to_owned(), ""),
+        "url" => (true, d.command.trim().to_owned(), ""),
         other => {
             let Some((cmd, label)) = preset_command(other) else {
                 return Err("unknown".into());
@@ -191,10 +237,10 @@ fn make_instance(slot: usize, kind: &str, command: &str, label: &str) -> Result<
     if is_url && !(cmd.starts_with("http://") || cmd.starts_with("https://")) {
         return Err("url".into());
     }
-    let label = if label.trim().is_empty() {
+    let label = if d.label.trim().is_empty() {
         default_label.to_owned()
     } else {
-        label.trim().to_owned()
+        d.label.trim().to_owned()
     };
     let icon = if is_url {
         format!("plugins/{STARTER}/icons/openUrl.png")
@@ -204,14 +250,25 @@ fn make_instance(slot: usize, kind: &str, command: &str, label: &str) -> Result<
     let state = state_json(&icon, &label);
     let action = action_json(is_url, &state);
     let settings = if is_url {
-        json!({"anticlockwise": "", "clockwise": "", "down": cmd, "up": ""})
+        json!({
+            "anticlockwise": d.anticlockwise.trim(),
+            "clockwise": d.clockwise.trim(),
+            "down": cmd,
+            "up": ""
+        })
     } else {
-        json!({"down": cmd, "file": "", "rotate": "", "show": false, "up": ""})
+        json!({
+            "down": cmd,
+            "file": "",
+            "rotate": d.rotate.trim(),
+            "show": false,
+            "up": ""
+        })
     };
     Ok(Some(json!({
         "action": action,
         "children": null,
-        "context": format!("Keypad.{slot}.0"),
+        "context": d.target.context(),
         "current_state": 0,
         "settings": settings,
         "states": [state]
@@ -227,6 +284,17 @@ fn opendeck_pids() -> Vec<u32> {
         let Some(name) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // Skip zombies left behind while a previous instance exits.
+        let zombie = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].trim_start().chars().next())
+            .is_some_and(|state| state == 'Z');
+        if zombie {
+            continue;
+        }
         if let Ok(comm) = std::fs::read_to_string(e.path().join("comm"))
             && comm.trim() == "opendeck"
         {
@@ -270,8 +338,9 @@ fn stop_opendeck() -> Option<PathBuf> {
 fn start_opendeck(exe: &Path) -> Result<(), String> {
     let mut cmd = if Path::new("/usr/bin/setsid").is_file() {
         let mut c = Command::new("/usr/bin/setsid");
-        // OpenDeck supports --hide; keep it in the background like before the edit.
-        c.arg(exe).arg("--hide");
+        // -f detaches OpenDeck completely, so QUANT does not collect zombies
+        // each time the profile is applied. --hide keeps it in the background.
+        c.arg("-f").arg(exe).arg("--hide");
         c
     } else {
         let mut c = Command::new(exe);
@@ -309,12 +378,34 @@ fn apply_profile(path: &Path, data: &Value) -> Result<bool, String> {
     result.map(|_| was_running)
 }
 
+fn slot_title(data: &Value, target: Target, en: bool) -> String {
+    let idx = target.index();
+    let prefix = if target.is_encoder() { "K" } else { "" };
+    let Some(inst) = data.get(target.array()).and_then(|k| k.get(idx)) else {
+        return format!("{prefix}{} · {}", idx + 1, tr(en, "volné", "empty"));
+    };
+    if inst.is_null() {
+        return format!("{prefix}{} · {}", idx + 1, tr(en, "volné", "empty"));
+    }
+    let action = inst["action"]["name"].as_str().unwrap_or("?");
+    let label = inst["states"][0]["text_override"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(action);
+    let short: String = label.chars().take(11).collect();
+    if target.is_encoder() {
+        format!("K{} · {short}", idx + 1)
+    } else {
+        format!("{} · {short}", idx + 1)
+    }
+}
+
 impl Panel {
     fn reload(&mut self) {
         self.profiles = find_profiles();
         self.loaded = true;
         self.index = 0;
-        self.selected = 0;
+        self.selected = Target::Key(0);
         self.slot_loaded = None;
         self.feedback.clear();
         self.error.clear();
@@ -332,28 +423,38 @@ impl Panel {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_else(|| json!({"infobars": [], "keys": [], "sliders": []}));
-        if !self.data["keys"].is_array() {
-            self.data["keys"] = json!([]);
+        for field in ["keys", "sliders"] {
+            if !self.data[field].is_array() {
+                self.data[field] = json!([]);
+            }
         }
-        const MAX_SLOTS: usize = 25;
-        let len = self.data["keys"].as_array().map_or(0, |a| a.len());
-        self.selected = self.selected.min(len.saturating_sub(1));
-        let _ = MAX_SLOTS;
+        let keys_len = self.data["keys"].as_array().map_or(0, |a| a.len());
+        self.selected = if keys_len > 0 {
+            Target::Key(self.selected.index().min(keys_len - 1))
+        } else {
+            Target::Key(0)
+        };
         self.slot_loaded = None;
         self.feedback.clear();
         self.error.clear();
         self.load_slot();
     }
 
+    fn slot(&self, target: Target) -> Value {
+        self.data
+            .get(target.array())
+            .and_then(|k| k.get(target.index()))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
     fn load_slot(&mut self) {
         self.slot_loaded = Some(self.selected);
         self.error.clear();
-        let inst = self
-            .data
-            .get("keys")
-            .and_then(|k| k.get(self.selected))
-            .cloned()
-            .unwrap_or(Value::Null);
+        self.rotate.clear();
+        self.clockwise.clear();
+        self.anticlockwise.clear();
+        let inst = self.slot(self.selected);
         if inst.is_null() {
             self.kind = "run".into();
             self.command.clear();
@@ -368,6 +469,7 @@ impl Panel {
         let down = inst["settings"]["down"].as_str().unwrap_or_default().to_owned();
         if uuid == RUN_UUID {
             self.command = down.clone();
+            self.rotate = inst["settings"]["rotate"].as_str().unwrap_or_default().to_owned();
             self.kind = "run".into();
             for kind in ["clip", "record", "replay", "screenshot"] {
                 if let Some((cmd, _)) = preset_command(kind)
@@ -380,6 +482,8 @@ impl Panel {
         } else if uuid == URL_UUID {
             self.kind = "url".into();
             self.command = down;
+            self.clockwise = inst["settings"]["clockwise"].as_str().unwrap_or_default().to_owned();
+            self.anticlockwise = inst["settings"]["anticlockwise"].as_str().unwrap_or_default().to_owned();
         } else {
             self.kind = "keep".into();
             self.command.clear();
@@ -394,13 +498,22 @@ impl Panel {
             self.error = tr(
                 en,
                 "Tlačítko používá jinou akci OpenDeck. Můžeš ho jen vymazat.",
-                "This button uses another OpenDeck action. You can only clear it.",
+                "This control uses another OpenDeck action. You can only clear it.",
             )
             .into();
             return;
         }
         let kind = if clear { "clear" } else { self.kind.as_str() };
-        let inst = match make_instance(self.selected, kind, &self.command, &self.label) {
+        let draft = Draft {
+            target: self.selected,
+            kind,
+            command: &self.command,
+            rotate: &self.rotate,
+            clockwise: &self.clockwise,
+            anticlockwise: &self.anticlockwise,
+            label: &self.label,
+        };
+        let inst = match make_instance(&draft) {
             Ok(v) => v,
             Err(e) => {
                 self.error = match e.as_str() {
@@ -412,15 +525,20 @@ impl Panel {
                 return;
             }
         };
-        let Some(keys) = self.data.get_mut("keys").and_then(|k| k.as_array_mut()) else {
-            self.error = tr(en, "Profil nemá pole tlačítek.", "The profile has no key array.").into();
+        let arr = self.selected.array();
+        if !self.data[arr].is_array() {
+            self.data[arr] = json!([]);
+        }
+        let idx = self.selected.index();
+        let Some(slots) = self.data.get_mut(arr).and_then(|k| k.as_array_mut()) else {
+            self.error = tr(en, "Profil nemá pole ovládacích prvků.", "The profile has no control array.").into();
             return;
         };
-        if self.selected >= keys.len() {
-            keys.resize(self.selected + 1, Value::Null);
+        if idx >= slots.len() {
+            slots.resize(idx + 1, Value::Null);
         }
-        let previous = keys[self.selected].clone();
-        keys[self.selected] = inst.unwrap_or(Value::Null);
+        let previous = slots[idx].clone();
+        slots[idx] = inst.unwrap_or(Value::Null);
         let path = self.profiles[self.index].path.clone();
         match apply_profile(&path, &self.data) {
             Ok(restarted) => {
@@ -435,10 +553,10 @@ impl Panel {
             }
             Err(e) => {
                 // Restore the in-memory view if writing failed.
-                if let Some(keys) = self.data.get_mut("keys").and_then(|k| k.as_array_mut())
-                    && self.selected < keys.len()
+                if let Some(slots) = self.data.get_mut(arr).and_then(|k| k.as_array_mut())
+                    && idx < slots.len()
                 {
-                    keys[self.selected] = previous;
+                    slots[idx] = previous;
                 }
                 self.error = format!("{}: {e}", tr(en, "Uložení selhalo", "Save failed"));
             }
@@ -446,20 +564,18 @@ impl Panel {
     }
 }
 
-fn slot_title(data: &Value, idx: usize, en: bool) -> String {
-    let Some(inst) = data.get("keys").and_then(|k| k.get(idx)) else {
-        return format!("{} · {}", idx + 1, tr(en, "volné", "empty"));
-    };
-    if inst.is_null() {
-        return format!("{} · {}", idx + 1, tr(en, "volné", "empty"));
-    }
-    let action = inst["action"]["name"].as_str().unwrap_or("?");
-    let label = inst["states"][0]["text_override"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(action);
-    let short: String = label.chars().take(11).collect();
-    format!("{} · {short}", idx + 1)
+fn text_field(ui: &mut Ui, value: &mut String, title: &str, hint: &str) {
+    ui.label(RichText::new(title).font(font(12., true)).color(MUTED));
+    let rect = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
+    place(
+        ui,
+        rect,
+        TextEdit::singleline(value)
+            .font(font(13., false))
+            .margin(Margin::symmetric(8, 4))
+            .hint_text(hint)
+            .desired_width(f32::INFINITY),
+    );
 }
 
 impl Panel {
@@ -498,7 +614,7 @@ impl Panel {
             && i < self.profiles.len()
         {
             self.index = i;
-            self.selected = 0;
+            self.selected = Target::Key(0);
             self.load_file();
         }
         if !self.feedback.is_empty() {
@@ -507,6 +623,9 @@ impl Panel {
         if !self.error.is_empty() {
             ui.colored_label(RED, &self.error);
         }
+        let gap = 6.0;
+        let width = ui.available_width();
+        let ch = if controls::compact(ui) { 42. } else { 56. };
         // 3x3 (or inferred) button grid
         let key_count = self
             .data
@@ -523,10 +642,7 @@ impl Panel {
         }
         .max(1);
         let rows = n.div_ceil(cols);
-        let gap = 6.0;
-        let width = ui.available_width();
         let cell = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(40.);
-        let ch = if controls::compact(ui) { 42. } else { 56. };
         ui.add_space(3.);
         for row in 0..rows {
             let (_, r) = ui.allocate_space(vec2(width, ch));
@@ -539,11 +655,50 @@ impl Panel {
                     r.min + vec2(col as f32 * (cell + gap), 0.),
                     vec2(cell, ch),
                 );
-                let label = slot_title(&self.data, idx, en);
-                if controls::choice(ui, rect, &label, self.selected == idx).clicked() {
-                    self.selected = idx;
+                let label = slot_title(&self.data, Target::Key(idx), en);
+                if controls::choice(ui, rect, &label, self.selected == Target::Key(idx)).clicked() {
+                    self.selected = Target::Key(idx);
                     self.load_slot();
                     self.feedback.clear();
+                }
+            }
+        }
+        // Rotary knobs / encoders
+        let enc_count = self
+            .data
+            .get("sliders")
+            .and_then(|k| k.as_array())
+            .map_or(0, |a| a.len());
+        if enc_count > 0 {
+            ui.add_space(2.);
+            ui.label(
+                RichText::new(tr(en, "Otočné ovladače", "Rotary knobs"))
+                    .font(font(12., true))
+                    .color(MUTED),
+            );
+            let cols = enc_count.min(3).max(1);
+            let rows = enc_count.div_ceil(cols);
+            let cell = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(40.);
+            let ch = if controls::compact(ui) { 38. } else { 50. };
+            for row in 0..rows {
+                let (_, r) = ui.allocate_space(vec2(width, ch));
+                for col in 0..cols {
+                    let idx = row * cols + col;
+                    if idx >= enc_count {
+                        continue;
+                    }
+                    let rect = Rect::from_min_size(
+                        r.min + vec2(col as f32 * (cell + gap), 0.),
+                        vec2(cell, ch),
+                    );
+                    let label = slot_title(&self.data, Target::Encoder(idx), en);
+                    if controls::choice(ui, rect, &label, self.selected == Target::Encoder(idx))
+                        .clicked()
+                    {
+                        self.selected = Target::Encoder(idx);
+                        self.load_slot();
+                        self.feedback.clear();
+                    }
                 }
             }
         }
@@ -552,17 +707,19 @@ impl Panel {
         if self.slot_loaded != Some(self.selected) {
             self.load_slot();
         }
+        let target_name = match self.selected {
+            Target::Key(i) => format!("{} {}", tr(en, "Tlačítko", "Button"), i + 1),
+            Target::Encoder(i) => {
+                format!("{} {}", tr(en, "Otočný ovladač", "Rotary knob"), i + 1)
+            }
+        };
+        let suffix = slot_title(&self.data, self.selected, en)
+            .split_once(" · ")
+            .map_or(String::new(), |(_, s)| s.to_owned());
         ui.label(
-            RichText::new(format!(
-                "{} {} · {}",
-                tr(en, "Tlačítko", "Button"),
-                self.selected + 1,
-                slot_title(&self.data, self.selected, en)
-                    .split_once(" · ")
-                    .map_or("", |(_, s)| s)
-            ))
-            .font(font(13., true))
-            .color(TEXT),
+            RichText::new(format!("{target_name} · {suffix}"))
+                .font(font(13., true))
+                .color(TEXT),
         );
         let kinds: Vec<(String, String)> = [
             ("run", tr(en, "Spustit příkaz", "Run command")),
@@ -577,6 +734,7 @@ impl Panel {
         .into_iter()
         .map(|(a, b)| (a.to_owned(), b.to_owned()))
         .collect();
+        let previous_kind = self.kind.clone();
         choose(
             ui,
             "sd-kind",
@@ -584,13 +742,16 @@ impl Panel {
             &mut self.kind,
             &kinds,
         );
+        if self.kind != previous_kind && self.kind == "keep" {
+            // Keep the existing action only; no other fields apply.
+        }
         if self.kind == "keep" {
             controls::hint(
                 ui,
                 tr(
                     en,
-                    "Tlačítko používá jinou akci OpenDeck. Můžeš ho jen vymazat.",
-                    "This button uses another OpenDeck action. You can only clear it.",
+                    "Tento ovládací prvek používá jinou akci OpenDeck. Můžeš ho jen vymazat.",
+                    "This control uses another OpenDeck action. You can only clear it.",
                 ),
             );
         } else if self.kind == "clear" {
@@ -600,26 +761,17 @@ impl Panel {
             );
         } else {
             if self.kind == "run" || self.kind == "url" {
-                let label = if self.kind == "url" {
+                let title = if self.kind == "url" {
                     tr(en, "URL", "URL")
                 } else {
                     tr(en, "Příkaz", "Command")
                 };
-                ui.label(RichText::new(label).font(font(12., true)).color(MUTED));
-                let rect = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
-                place(
-                    ui,
-                    rect,
-                    TextEdit::singleline(&mut self.command)
-                        .font(font(13., false))
-                        .margin(Margin::symmetric(8, 4))
-                        .hint_text(if self.kind == "url" {
-                            "https://example.com"
-                        } else {
-                            "command --with args"
-                        })
-                        .desired_width(f32::INFINITY),
-                );
+                let hint = if self.kind == "url" {
+                    "https://example.com"
+                } else {
+                    "command --with args"
+                };
+                text_field(ui, &mut self.command, title, hint);
             } else {
                 let desc = match self.kind.as_str() {
                     "clip" => tr(en, "Spustí QUANT a uloží poslední klip.", "Tells QUANT to save the latest clip."),
@@ -629,20 +781,32 @@ impl Panel {
                 };
                 controls::hint(ui, desc);
             }
-            ui.label(
-                RichText::new(tr(en, "Popisek na tlačítku", "Button label"))
-                    .font(font(12., true))
-                    .color(MUTED),
-            );
-            let rect = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
-            place(
+            if self.selected.is_encoder() && self.kind == "run" {
+                text_field(
+                    ui,
+                    &mut self.rotate,
+                    tr(en, "Příkaz při otáčení (%d = dílky)", "Rotate command (%d = ticks)"),
+                    "command with %d",
+                );
+            } else if self.selected.is_encoder() && self.kind == "url" {
+                text_field(
+                    ui,
+                    &mut self.clockwise,
+                    tr(en, "URL po směru hodin", "Clockwise URL"),
+                    "https://example.com",
+                );
+                text_field(
+                    ui,
+                    &mut self.anticlockwise,
+                    tr(en, "URL proti směru hodin", "Anticlockwise URL"),
+                    "https://example.com",
+                );
+            }
+            text_field(
                 ui,
-                rect,
-                TextEdit::singleline(&mut self.label)
-                    .font(font(13., false))
-                    .margin(Margin::symmetric(8, 4))
-                    .hint_text(tr(en, "např. Clip", "e.g. Clip"))
-                    .desired_width(f32::INFINITY),
+                &mut self.label,
+                tr(en, "Popisek na tlačítku", "Button label"),
+                tr(en, "např. Clip", "e.g. Clip"),
             );
         }
         ui.add_space(4.);
@@ -678,8 +842,8 @@ impl Panel {
             ui,
             tr(
                 en,
-                "Změny se uloží do profilu OpenDeck. Pokud OpenDeck běží, automaticky se restartuje. Posuvníky a otočné ovladače zůstanou nedotčené.",
-                "Changes are saved into the OpenDeck profile. If OpenDeck is running it is restarted automatically. Sliders and encoders are left untouched.",
+                "Změny se uloží do profilu OpenDeck. Pokud OpenDeck běží, automaticky se restartuje. Otočné ovladače můžeš také přiřadit; u příkazu při otáčení nahradí %d počet dílků.",
+                "Changes are saved into the OpenDeck profile. If OpenDeck is running it is restarted automatically. Rotary knobs can be assigned too; %d in the rotate command is replaced by ticks.",
             ),
         );
     }

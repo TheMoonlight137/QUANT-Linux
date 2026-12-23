@@ -52,8 +52,7 @@ wasapi = "0.28"
 windows-sys = { version = "0.61", features=["Win32_System_DataExchange","Win32_System_Memory","Win32_Storage_FileSystem","Win32_UI_Shell_Common","Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_Security","Win32_System_Registry","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_UI_ColorSystem","Win32_System_SystemInformation","Win32_System_LibraryLoader"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"
-tray-icon = {version="0.27",features=["libappindicator"]}
+tray-icon = {version="0.27",features=["ksni"]}
 arboard={version="3.7",default-features=false,features=["image-data","wayland-data-control"]}
 
 [dev-dependencies]
