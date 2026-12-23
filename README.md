@@ -35,9 +35,11 @@ opened (hover shows why):
 - **Stream Dock** is a Linux extra: it edits OpenDeck profiles and assigns
   both the 3×3 buttons and the 3 rotary knobs (encoders) to Run Command, Open
   URL, or QUANT presets (clip, record, replay, screenshot). Knobs also get a
-  rotate command (with `%d` ticks) or clockwise/anticlockwise URLs. Saving
-  restarts OpenDeck in the background so the device picks up changes. It needs
-  OpenDeck (`~/.config/opendeck/profiles`).
+  rotate command (with `%d` ticks) or clockwise/anticlockwise URLs. Every
+  control can also use a custom button image, cropped to a square 288×288 and
+  stored in OpenDeck's images folder. Saving restarts OpenDeck in the
+  background so the device picks up changes. It needs OpenDeck
+  (`~/.config/opendeck/profiles`).
 
 Other Linux limitations to know about:
 

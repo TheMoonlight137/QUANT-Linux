@@ -84,7 +84,7 @@ cargo run --release
 | Trash | Freedesktop trash in `~/.local/share/Trash`, including files on other mounts. |
 | Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via StatusNotifier (`ksni`), shown in the quickshell bar. |
 | Updates | Version check works, but the published installers are Windows packages; installing an update on Linux fails gracefully. |
-| Stream Dock | Extra Linux tool that edits OpenDeck profiles (`~/.config/opendeck/profiles`) and restarts OpenDeck hidden. It binds both the 3×3 buttons and the 3 rotary knobs (encoders) to Run Command, Open URL, or QUANT presets via `~/.config/quant/quant.sock` (`QUANT --clip/--record/--replay/--screenshot/--show`). Encoders support a rotate command (`%d` ticks) and clockwise/anticlockwise URLs. |
+| Stream Dock | Extra Linux tool that edits OpenDeck profiles (`~/.config/opendeck/profiles`) and restarts OpenDeck hidden. It binds both the 3×3 buttons and the 3 rotary knobs (encoders) to Run Command, Open URL, or QUANT presets via `~/.config/quant/quant.sock` (`QUANT --clip/--record/--replay/--screenshot/--show`). Encoders support a rotate command (`%d` ticks) and clockwise/anticlockwise URLs. Every control also has a button image picker: the chosen file is center-cropped to 288×288 and saved to OpenDeck's `images/` tree as `0-user.png`, with `image_override` written to the profile. |
 
 ### Known limitations on Linux
 

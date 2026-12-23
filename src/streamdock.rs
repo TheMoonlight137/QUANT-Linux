@@ -4,6 +4,7 @@ use super::*;
 use controls::{font, place};
 use layout::{MUTED, RED, TEXT, action_cell, choose, green, primary, tr};
 use serde_json::{Value, json};
+use image::imageops::FilterType;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::result::Result;
@@ -70,6 +71,15 @@ pub struct Panel {
     slot_loaded: Option<Target>,
     feedback: String,
     error: String,
+    image_changed: bool,
+    image_remove: bool,
+    image_name: String,
+    chosen: Option<image::RgbaImage>,
+    preview_img: Option<image::RgbaImage>,
+    preview_tex: Option<TextureHandle>,
+    preview_dirty: bool,
+    preview_version: u64,
+    image_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
 }
 
 fn opendeck_dir() -> PathBuf {
@@ -378,6 +388,20 @@ fn apply_profile(path: &Path, data: &Value) -> Result<bool, String> {
     result.map(|_| was_running)
 }
 
+fn square_image(img: image::DynamicImage) -> image::RgbaImage {
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let side = w.min(h).max(1);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let cropped = image::imageops::crop_imm(&rgba, x, y, side, side).to_image();
+    if side == 288 {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, 288, 288, FilterType::Lanczos3)
+    }
+}
+
 fn slot_title(data: &Value, target: Target, en: bool) -> String {
     let idx = target.index();
     let prefix = if target.is_encoder() { "K" } else { "" };
@@ -437,7 +461,62 @@ impl Panel {
         self.slot_loaded = None;
         self.feedback.clear();
         self.error.clear();
+        self.image_changed = false;
+        self.image_remove = false;
+        self.chosen = None;
         self.load_slot();
+    }
+
+    fn image_dir(&self, target: Target) -> Option<PathBuf> {
+        let p = self.profiles.get(self.index)?;
+        Some(
+            opendeck_dir()
+                .join("images")
+                .join(&p.device)
+                .join(&p.profile)
+                .join(target.context()),
+        )
+    }
+
+    fn reset_image(&mut self) {
+        self.image_changed = false;
+        self.image_remove = false;
+        self.chosen = None;
+        self.image_rx = None;
+        self.image_name.clear();
+        self.preview_img = None;
+        self.preview_tex = None;
+        self.preview_version = self.preview_version.wrapping_add(1);
+        self.preview_dirty = true;
+    }
+
+    fn adopt_image(&mut self, path: PathBuf, en: bool) {
+        match image::open(&path) {
+            Ok(img) => {
+                let square = square_image(img);
+                self.image_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.chosen = Some(square.clone());
+                self.preview_img = Some(square);
+                self.image_changed = true;
+                self.image_remove = false;
+                self.bump_preview();
+                self.error.clear();
+            }
+            Err(e) => {
+                self.error = format!(
+                    "{}: {e}",
+                    tr(en, "Obrázek se nepodařilo načíst", "Could not read the image")
+                );
+            }
+        }
+    }
+
+    fn bump_preview(&mut self) {
+        self.preview_version = self.preview_version.wrapping_add(1);
+        self.preview_dirty = true;
     }
 
     fn slot(&self, target: Target) -> Value {
@@ -454,12 +533,30 @@ impl Panel {
         self.rotate.clear();
         self.clockwise.clear();
         self.anticlockwise.clear();
+        self.reset_image();
         let inst = self.slot(self.selected);
         if inst.is_null() {
             self.kind = "run".into();
             self.command.clear();
             self.label.clear();
             return;
+        }
+        if let Some(ov) = inst["states"][0]["image_override"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            let path = if ov.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                self.image_dir(self.selected).map(|d| d.join(ov))
+            } else {
+                Some(opendeck_dir().join(ov))
+            };
+            if let Some(path) = path
+                && let Ok(img) = image::open(&path)
+            {
+                self.preview_img = Some(img.into_rgba8());
+                self.image_name = ov.to_owned();
+                self.bump_preview();
+            }
         }
         let uuid = inst["action"]["uuid"].as_str().unwrap_or_default();
         self.label = inst["states"][0]["text_override"]
@@ -513,7 +610,8 @@ impl Panel {
             anticlockwise: &self.anticlockwise,
             label: &self.label,
         };
-        let inst = match make_instance(&draft) {
+        let prev_override = self.slot(self.selected)["states"][0]["image_override"].clone();
+        let mut inst = match make_instance(&draft) {
             Ok(v) => v,
             Err(e) => {
                 self.error = match e.as_str() {
@@ -525,6 +623,22 @@ impl Panel {
                 return;
             }
         };
+        if let Some(v) = inst.as_mut() {
+            if !self.image_changed {
+                v["states"][0]["image_override"] = prev_override;
+            } else if self.image_remove || self.chosen.is_none() {
+                v["states"][0]["image_override"] = Value::Null;
+            } else if let Some(img) = &self.chosen {
+                if let Some(dir) = self.image_dir(self.selected) {
+                    if std::fs::create_dir_all(&dir).is_ok() && img.save(dir.join("0-user.png")).is_ok() {
+                        v["states"][0]["image_override"] = Value::String("0-user.png".into());
+                    } else {
+                        self.error = tr(en, "Obrázek se nepodařilo uložit.", "Could not save the image.").into();
+                        return;
+                    }
+                }
+            }
+        }
         let arr = self.selected.array();
         if !self.data[arr].is_array() {
             self.data[arr] = json!([]);
@@ -582,6 +696,17 @@ impl Panel {
     pub fn ui(&mut self, ui: &mut Ui, en: bool) {
         if !self.loaded {
             self.reload();
+        }
+        if let Some(rx) = self.image_rx.take() {
+            match rx.try_recv() {
+                Ok(Some(path)) => self.adopt_image(path, en),
+                Ok(None) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.image_rx = Some(rx);
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
         }
         if self.profiles.is_empty() {
             controls::hint(
@@ -808,6 +933,69 @@ impl Panel {
                 tr(en, "Popisek na tlačítku", "Button label"),
                 tr(en, "např. Clip", "e.g. Clip"),
             );
+            // Custom key image override
+            if self.preview_dirty {
+                self.preview_tex = self.preview_img.as_ref().map(|img| {
+                    let color = ColorImage::from_rgba_unmultiplied(
+                        [img.width() as _, img.height() as _],
+                        img.as_raw(),
+                    );
+                    ui.ctx().load_texture(
+                        format!("sd-preview-{}", self.preview_version),
+                        color,
+                        TextureOptions::LINEAR,
+                    )
+                });
+                self.preview_dirty = false;
+            }
+            ui.label(
+                RichText::new(tr(en, "Obrázek tlačítka", "Button image"))
+                    .font(font(12., true))
+                    .color(MUTED),
+            );
+            if let (Some(tex), true) = (&self.preview_tex, self.preview_img.is_some()) {
+                ui.horizontal(|ui| {
+                    ui.add(Image::new((tex.id(), vec2(48., 48.))).corner_radius(6));
+                    if !self.image_name.is_empty() {
+                        ui.label(RichText::new(&self.image_name).color(MUTED));
+                    }
+                });
+            }
+            ui.columns(2, |cols| {
+                let picker_busy = self.image_rx.is_some();
+                let picker_label = if picker_busy {
+                    tr(en, "Čekám na výběr…", "Waiting for picker…")
+                } else {
+                    tr(en, "Vybrat obrázek…", "Choose image…")
+                };
+                if action_cell(&mut cols[0], picker_label, false) && !picker_busy {
+                    // Run the portal picker on its own thread so the UI keeps
+                    // responding while the file chooser is open.
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let dialog = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]);
+                        let _ = tx.send(dialog.pick_file());
+                    });
+                    self.image_rx = Some(rx);
+                }
+                if self.preview_img.is_some()
+                    && action_cell(
+                        &mut cols[1],
+                        tr(en, "Odebrat obrázek", "Remove image"),
+                        false,
+                    )
+                {
+                    self.chosen = None;
+                    self.preview_img = None;
+                    self.preview_tex = None;
+                    self.image_name.clear();
+                    self.image_changed = true;
+                    self.image_remove = true;
+                    self.bump_preview();
+                    self.preview_tex = None;
+                }
+            });
         }
         ui.add_space(4.);
         if primary(
