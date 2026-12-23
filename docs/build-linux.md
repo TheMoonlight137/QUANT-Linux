@@ -82,9 +82,9 @@ cargo run --release
 | File and folder pickers | XDG Desktop Portal (`rfd` xdg-portal backend); the portal chooser opens through the session's desktop portal (Hyprland/KDE/GTK). |
 | Open folder / reveal file | `org.freedesktop.FileManager1.ShowItems` via the session file manager, falling back to `xdg-open`. |
 | Trash | Freedesktop trash in `~/.local/share/Trash`, including files on other mounts. |
-| Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via libayatana-appindicator. |
+| Tray / autostart | XDG autostart entry in `~/.config/autostart/QUANT.desktop`; tray via StatusNotifier (`ksni`), shown in the quickshell bar. |
 | Updates | Version check works, but the published installers are Windows packages; installing an update on Linux fails gracefully. |
-| Stream Dock | Extra Linux tool that edits OpenDeck profiles (`~/.config/opendeck/profiles`) and restarts OpenDeck. It can bind buttons to Run Command, Open URL, or QUANT presets via the local socket at `~/.config/quant/quant.sock` (`QUANT --clip/--record/--replay/--screenshot`). |
+| Stream Dock | Extra Linux tool that edits OpenDeck profiles (`~/.config/opendeck/profiles`) and restarts OpenDeck hidden. It binds both the 3×3 buttons and the 3 rotary knobs (encoders) to Run Command, Open URL, or QUANT presets via `~/.config/quant/quant.sock` (`QUANT --clip/--record/--replay/--screenshot/--show`). Encoders support a rotate command (`%d` ticks) and clockwise/anticlockwise URLs. |
 
 ### Known limitations on Linux
 
@@ -104,8 +104,12 @@ cargo run --release
 - **Phone camera / virtual camera and microphone:** these rely on Windows
   virtual devices (VB-CABLE, OBS virtual camera, etc.) and are experimental on
   Linux.
-- **Hide QUANT while recording:** hiding uses the windowing backend's hide
-  command; restore through the tray icon or a shortcut.
-- **Window geometry on Hyprland:** the compact/expanded sizes and saved positions
-  are applied through `hyprctl` because Wayland does not let a client resize a
-  stateful toplevel. The window close button quits the app directly on Linux.
+- **Hide QUANT while recording:** on Hyprland QUANT moves to the private
+  `special:quant-minimized` workspace; restore via the QUANT tray icon or
+  `QUANT --show`.
+- **Window manager on Hyprland:** compact/expanded sizes and positions,
+  maximize/restore, and minimize buttons are applied through `hyprctl` because
+  Wayland does not let a client resize a stateful toplevel and Hyprland has no
+  native minimized state. Minus/minimize sends QUANT to `special:quant-minimized`;
+  click the QUANT tray icon in the bar (or run `QUANT --show`) to restore. The
+  close button quits the app directly on Linux.
