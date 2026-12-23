@@ -75,12 +75,18 @@ fn hypr_apply_geometry(size: Vec2, saved: Option<Pos2>) -> bool {
     let h = size.y.round().max(300.) as i32;
     let windows = super::monitors();
     let (cx, cy) = (win.at[0] + win.size[0] / 2, win.at[1] + win.size[1] / 2);
-    let mon = windows
-        .iter()
-        .find(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
-        .or_else(|| windows.first())
-        .copied()
-        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+    // With no saved position, open on the primary monitor instead of whichever
+    // output happened to be focused (e.g. a headless Sunshine output).
+    let mon = if saved.is_none() {
+        windows.first().copied()
+    } else {
+        windows
+            .iter()
+            .find(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+            .or_else(|| windows.first())
+            .copied()
+    }
+    .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
     let (mut x, mut y) = match saved {
         Some(p) => (p.x.round() as i32, p.y.round() as i32),
         // Center like the Windows window anchor does on first use.
@@ -214,6 +220,34 @@ pub fn theme(ctx: &Context) -> HashMap<String, TextureHandle> {
             names.insert(0, name.into());
         }
         fonts.families.insert(family, names);
+    }
+    // Linux has no Segoe UI. Add a font with arrow/symbol coverage as a
+    // fallback so "YouTube → MP4" renders an arrow instead of a tofu box.
+    #[cfg(not(windows))]
+    {
+        let paths = [
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        ];
+        if let Some(bytes) = paths.iter().find_map(|p| fs::read(p).ok()) {
+            fonts
+                .font_data
+                .insert("symbols".into(), FontData::from_owned(bytes).into());
+            for family in [
+                FontFamily::Proportional,
+                FontFamily::Monospace,
+                FontFamily::Name("bold".into()),
+                FontFamily::Name("display".into()),
+            ] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .push("symbols".into());
+            }
+        }
     }
     ctx.set_fonts(fonts);
     style.visuals = Visuals::dark();
