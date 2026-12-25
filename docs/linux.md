@@ -5,8 +5,9 @@ engine, library and duplicate finder with the Windows application. It has its
 own native egui front-end in `src/linux_app.rs` and is a separate binary,
 `quant-linux`, so the Windows sources stay as they are.
 
-All tools except Anti screen share have a Linux implementation. Some depend on what the desktop
-allows; see [Limits](#limits).
+All tools except Anti screen share have a Linux implementation, plus two extra
+tools from the Linux fork (Stream Dock and Window Layouts). Some depend on what
+the desktop allows; see [Limits](#limits).
 
 ## Build
 
@@ -195,8 +196,11 @@ them to the freedesktop trash.
   from `statvfs`.
 
 - **Recording** and **Clipping** run `gpu-screen-recorder`, which encodes on the
-  GPU and keeps the replay in memory. The default shortcuts are Ctrl+Alt+F9
-  (record), Ctrl+Alt+F8 (replay) and Ctrl+Alt+F10 (clip).
+  GPU and keeps the replay in memory. The default shortcuts are
+  Ctrl+Alt+Shift+F9 (record), Ctrl+Alt+Shift+F8 (replay) and
+  Ctrl+Alt+Shift+F10 (clip); the extra Shift avoids the kernel's
+  Ctrl+Alt+F1..F12 virtual-terminal switches. Bare Ctrl+Alt+F shortcuts from
+  older preferences are migrated automatically.
 - **Screenshot** uses the Screenshot portal, or `grim` if that fails, with crop
   and a pixel colour reader.
 - **App mixer**, **Microphone** and **AI Voice Changer** use the sound server.
@@ -211,6 +215,20 @@ them to the freedesktop trash.
 - **Uninstaller** removes desktop apps through pacman, apt, dnf, zypper or
   Flatpak. It shows what the package manager would remove and asks before
   doing it; leftover user files go to the trash.
+- **Stream Dock** (extra from the Linux fork) edits OpenDeck profiles in
+  `~/.config/opendeck/profiles` and restarts OpenDeck hidden. It assigns the
+  3×3 keys and 3 rotary encoders to Run Command, Open URL, or QUANT presets
+  (`--trigger clip/record/replay/screenshot`), with rotate commands (`%d`
+  ticks), clockwise/anticlockwise URLs, and custom 288×288 button images. It
+  needs OpenDeck installed and a Stream Dock device configured in it.
+- **Window Layouts** (extra from the Linux fork, Hyprland only) saves normal
+  windows with workspace, position, size, floating and fullscreen state to
+  `$XDG_CONFIG_HOME/QUANT/layouts.json`, previews the arrangement, and restores
+  it through `hyprctl`. Exact mode floats matched windows at saved geometry;
+  tiled mode keeps tiled windows tiled. Each layout workspace admits only the
+  number of windows saved there; extra windows are pushed to the next free
+  workspace. If an apply takes quickshell down, QUANT relaunches it with the
+  same command line. The tool is greyed out when Hyprland is unavailable.
 - **Limiter** caps the download speed of one app. A helper started through
   `pkexec` finds the app's local ports and adds an nftables table for them. The
   table is removed when the limit is switched off or QUANT exits.
@@ -259,6 +277,8 @@ them to the freedesktop trash.
 | `src/linux_main.rs` | Entry point of `quant-linux`; an empty stub on Windows |
 | `src/linux_app.rs` | Linux egui front-end, CLI helpers and UI tests |
 | `src/linux/*.rs` | Linux tool modules included by `linux_app.rs` |
+| `src/linux/streamdock.rs`, `src/linux/window_layouts.rs` | Extra Linux-fork tools (OpenDeck profiles and saved Hyprland window layouts) |
+| `src/linux/extra_ui.rs` | Small shared UI helpers for those tools |
 | `packaging/linux` | Desktop entry and AppImage script |
 | `src/lib.rs` and its modules | Shared engine (`engine.rs`, `extras.rs`, `mega.rs`, `pictures.rs`, `split.rs`, `workshop.rs`, `system.rs`) |
 | `src/system.rs` | Platform modules: Windows Registry/Shell APIs, Linux freedesktop implementations |

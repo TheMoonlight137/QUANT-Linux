@@ -46,6 +46,25 @@ pub struct Settings {
     /// Recording, replay, save clip, screenshot. Same defaults as on Windows.
     pub keys: [String; 4],
 }
+impl Settings {
+    /// On Linux Ctrl+Alt+F1..F12 are kernel VT switches. Add Shift to any
+    /// bare shortcut so recording never pulls the user out of the desktop.
+    pub fn sanitize(&mut self) {
+        for key in &mut self.keys {
+            let parts: Vec<&str> = key.split('+').map(str::trim).collect();
+            if parts.len() == 3
+                && parts[0].eq_ignore_ascii_case("ctrl")
+                && parts[1].eq_ignore_ascii_case("alt")
+            {
+                let lower = parts[2].to_ascii_lowercase();
+                let f = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok());
+                if matches!(f, Some(1..=12)) {
+                    *key = format!("Ctrl+Alt+Shift+{}", parts[2]);
+                }
+            }
+        }
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -61,9 +80,9 @@ impl Default for Settings {
             delay: 0,
             copy: true,
             keys: [
-                "Ctrl+Alt+F9".into(),
-                "Ctrl+Alt+F8".into(),
-                "Ctrl+Alt+F10".into(),
+                "Ctrl+Alt+Shift+F9".into(),
+                "Ctrl+Alt+Shift+F8".into(),
+                "Ctrl+Alt+Shift+F10".into(),
                 String::new(),
             ],
         }
@@ -767,7 +786,7 @@ impl Hub {
                 TextEdit::singleline(key)
                     .margin(eframe::egui::Margin::symmetric(9, 7))
                     .desired_width(150.)
-                    .hint_text("Ctrl+Alt+F9"),
+                    .hint_text("Ctrl+Alt+Shift+F9"),
             );
             if !key.is_empty() && input::Combo::parse(key).is_none() {
                 ui.colored_label(RED, tr(en, "Neplatná zkratka", "Invalid shortcut"));
@@ -1205,6 +1224,19 @@ fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_vt_shortcuts_gain_shift() {
+        assert_eq!(Settings::default().keys[0], "Ctrl+Alt+Shift+F9");
+        let mut s = Settings {
+            keys: ["Ctrl+Alt+F9".into(), "ctrl+alt+f12".into(), "F8".into(), String::new()],
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.keys[0], "Ctrl+Alt+Shift+F9");
+        assert_eq!(s.keys[1], "Ctrl+Alt+Shift+f12");
+        assert_eq!(s.keys[2], "F8");
+    }
 
     #[test]
     fn lists_monitors_without_cameras() {

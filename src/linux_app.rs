@@ -39,6 +39,8 @@ mod colour;
 mod connect;
 #[path = "linux/disk.rs"]
 mod disk;
+#[path = "linux/extra_ui.rs"]
+mod extra_ui;
 #[path = "linux/input.rs"]
 mod input;
 #[path = "linux/limiter.rs"]
@@ -55,8 +57,12 @@ mod screen;
 mod share;
 #[path = "linux/sorter.rs"]
 mod sorter;
+#[path = "linux/streamdock.rs"]
+mod streamdock;
 #[path = "linux/vision.rs"]
 mod vision;
+#[path = "linux/window_layouts.rs"]
+mod window_layouts;
 
 const BG: Color32 = Color32::from_rgb(11, 11, 14);
 const PANEL: Color32 = Color32::from_rgb(19, 19, 22);
@@ -167,10 +173,12 @@ impl Default for Prefs {
 }
 
 fn load_prefs() -> Prefs {
-    fs::read(config_dir().join("preferences.json"))
+    let mut p: Prefs = fs::read(config_dir().join("preferences.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    p.screen.sanitize();
+    p
 }
 
 fn save_prefs(p: &Prefs) -> Result<()> {
@@ -273,7 +281,7 @@ fn supported(t: &Tool) -> bool {
             | "sorter" | "disk" | "narration" | "wificam" | "clipboard" | "restore" | "translate"
             | "ocr" | "capture" | "clipping" | "screenshot" | "mixer" | "microphone" | "voice"
             | "wifimic" | "touchpad" | "second" | "speaker" | "clicker" | "display" | "uninstall"
-            | "limiter" | "netcheck" | "symbols" | "cover"
+            | "limiter" | "netcheck" | "symbols" | "cover" | "streamdock" | "wlayouts"
     )
 }
 
@@ -894,6 +902,8 @@ struct LinuxApp {
     symbols: crate::symbols::Panel,
     hub: screen::Hub,
     shot: screen::Shot,
+    streamdock: streamdock::Panel,
+    window_layouts: window_layouts::Panel,
 }
 
 impl LinuxApp {
@@ -951,6 +961,8 @@ impl LinuxApp {
             symbols: Default::default(),
             hub,
             shot: screen::Shot::default(),
+            streamdock: streamdock::Panel::default(),
+            window_layouts: window_layouts::Panel::default(),
         }
     }
 
@@ -1657,6 +1669,8 @@ impl LinuxApp {
             "voice" => self.audio.voice(ui, en, &mut self.p.audio),
             "clicker" => self.clicker.ui(ui, en, &mut self.p.clicker),
             "symbols" => crate::symbols::ui(ui, en, &mut self.symbols),
+            "streamdock" => self.streamdock.ui(ui, en),
+            "wlayouts" => self.window_layouts.ui(ui, en),
             "cover" => {
                 ui.colored_label(
                     MUTED,
@@ -3631,7 +3645,7 @@ mod tests {
         let en = catalog(true);
         let cs = catalog(false);
         assert_eq!(en.len(), cs.len());
-        assert_eq!(cs.len(), 103);
+        assert_eq!(cs.len(), 105);
         let icons: HashMap<String, String> =
             serde_json::from_str(include_str!("../ui/icons.json")).unwrap();
         for t in &en {
@@ -3870,7 +3884,7 @@ mod tests {
         let en = catalog(true);
         let missing: Vec<_> = en.iter().filter(|t| !supported(t)).map(|t| &t.id).collect();
         assert!(missing.is_empty(), "{missing:?}");
-        assert_eq!(en.len(), 103);
+        assert_eq!(en.len(), 105);
     }
 
     #[test]
